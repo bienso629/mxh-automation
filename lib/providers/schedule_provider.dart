@@ -7,6 +7,8 @@ import '../core/services/database_service.dart';
 import '../core/services/local_config_service.dart';
 import '../core/services/native_ai_service.dart';
 import '../core/services/persona_service.dart';
+import '../core/services/smart_autoclicker_service.dart';
+import '../core/services/smart_scenario_builder_service.dart';
 import '../core/services/socks5_proxy_service.dart';
 import '../core/services/storage_service.dart';
 import '../core/services/task_notification_service.dart';
@@ -32,6 +34,15 @@ typedef ScheduleAiTaskRunner = Future<AiTaskExecutionResult> Function({
   required ServerModel? server,
   required String prompt,
   required String scopeWorkingDir,
+  required void Function(String status) onStatus,
+  required bool Function() isCancelled,
+});
+
+typedef ScheduleSmartClickerTaskRunner = Future<SmartAutoClickerRunResult> Function({
+  required PersonaProfile persona,
+  required ScheduleTaskModel task,
+  required String adbSerial,
+  required String adbPath,
   required void Function(String status) onStatus,
   required bool Function() isCancelled,
 });
@@ -245,6 +256,7 @@ class ScheduleProvider extends ChangeNotifier {
   final TaskNotificationService _notifyService = TaskNotificationService();
   final NativeAiService _nativeAiService = NativeAiService();
   final AdbManagerService _adbManagerService = AdbManagerService();
+  final SmartAutoClickerService _smartAutoClickerService = SmartAutoClickerService();
   final _ScheduleResourceQueue _resourceQueue = _ScheduleResourceQueue();
   final _DeviceSlotSemaphore _deviceSlotSemaphore = _DeviceSlotSemaphore();
 
@@ -252,6 +264,7 @@ class ScheduleProvider extends ChangeNotifier {
   ScheduleBrowserLauncher? browserLauncherOverride;
   ScheduleDeviceTaskRunner? deviceTaskRunnerOverride;
   ScheduleAiTaskRunner? aiTaskRunnerOverride;
+  ScheduleSmartClickerTaskRunner? smartClickerTaskRunnerOverride;
   Future<ServerModel?> Function()? serverResolverOverride;
   Future<Map<String, PersonaProfile>> Function()? personasLoaderOverride;
   int? maxConcurrentDeviceSlotsOverride;
@@ -382,8 +395,11 @@ class ScheduleProvider extends ChangeNotifier {
     String? mxhToolPath,
   }) {
     final isDevice = task.executionMode == 'device';
-    final platform = _detectPlatformLabel(task.targetUrl);
+    final targets = task.targetUrls;
+    final firstTarget = targets.isNotEmpty ? targets.first : task.targetUrl.trim();
+    final platform = _detectPlatformLabel(firstTarget.isNotEmpty ? firstTarget : task.title);
     final commentText = task.commentContent?.trim() ?? '';
+    final effectiveActions = task.effectiveActions;
     final envLabel = isDevice ? 'THIẾT BỊ ANDROID (ADB/AVD)' : 'TRÌNH DUYỆT CÔ LẬP (CDP)';
     final serialHint = (adbSerial != null && adbSerial.trim().isNotEmpty) ? adbSerial.trim() : '<ADB_SERIAL>';
     final adbCmd = (adbPath != null && adbPath.trim().isNotEmpty) ? adbPath.trim() : 'adb';
@@ -392,27 +408,142 @@ class ScheduleProvider extends ChangeNotifier {
     final buf = StringBuffer();
     buf.writeln('THỰC THI TÁC VỤ LỊCH TRÌNH HẸN GIỜ (BẮT BUỘC THAO TÁC THẬT VÀ KIỂM CHỨNG 100% TRÊN GIAO DIỆN)');
     buf.writeln('- Tiêu đề tác vụ: ${task.title}');
-    buf.writeln('- Nhân vật thực thi (duy nhất): ${persona.name} (ProfileKey: ${persona.effectiveEntryKey})');
+    buf.writeln('- Nhân vật thực thi (duy nhất): ${persona.name} (${persona.age} tuổi, ${persona.gender}${persona.bio.trim().isNotEmpty ? ', phong cách: ${persona.bio.trim()}' : ''}, ProfileKey: ${persona.effectiveEntryKey})');
     buf.writeln('- Môi trường bắt buộc: $envLabel');
     buf.writeln('- Nền tảng mục tiêu: $platform');
-    buf.writeln('- Đường dẫn mục tiêu: ${task.targetUrl}');
+    if (targets.length > 1) {
+      buf.writeln('- Danh sách kênh / mục tiêu (${targets.length}):');
+      for (int i = 0; i < targets.length; i++) {
+        buf.writeln('  ${i + 1}. ${targets[i]}');
+      }
+    } else if (firstTarget.isNotEmpty) {
+      buf.writeln('- Đường dẫn / tên kênh mục tiêu: $firstTarget');
+    }
+    if (task.isChannelEngage) {
+      buf.writeln('- Chế độ mục tiêu: ${task.targetType == 'feed' ? 'Lướt bảng tin tự do' : 'Kênh / Trang cá nhân / Tài khoản'}');
+      buf.writeln('- Số bài viết / video cần tương tác: ${task.maxItems} bài (${task.selectionStrategyLabel})');
+      buf.writeln('- Tổ hợp hành động bắt buộc: ${effectiveActions.join(', ')}');
+    } else if (effectiveActions.length > 1) {
+      buf.writeln('- Tổ hợp hành động trên bài viết: ${effectiveActions.join(', ')}');
+    }
     if (isDevice) {
       buf.writeln('- Thiết bị Android ĐÃ ĐƯỢC KHỞI CHẠY SẴN: ADB serial = `$serialHint` (lệnh ADB: `$adbCmd -s $serialHint ...`)');
       buf.writeln('- Công cụ đọc & điều khiển UI thật: `$toolCmd ui-dump --serial $serialHint`, `$toolCmd adb-tap --serial $serialHint ...`, `$toolCmd adb-type --serial $serialHint --text "..."`, `$toolCmd adb-screenshot --serial $serialHint --out /tmp/mxh_verify.png`');
     }
     if (commentText.isNotEmpty) {
-      buf.writeln('- Nội dung văn bản bắt buộc cần đăng / bình luận: "$commentText"');
+      buf.writeln(
+        task.commentStyle == 'fixed'
+            ? '- Nội dung văn bản / mẫu bình luận (chọn 1 dòng nếu có nhiều dòng): "$commentText"'
+            : '- Gợi ý phong cách / chủ đề bình luận cho AI tự sáng tạo theo nội dung bài: "$commentText"',
+      );
     }
     buf.writeln('');
     buf.writeln('NGUYÊN TẮC CẤM BÁO XONG GIẢ (CỰC KỲ QUAN TRỌNG):');
     buf.writeln('- TUYỆT ĐỐI KHÔNG chỉ mở link rồi kết luận xong.');
     buf.writeln('- TUYỆT ĐỐI KHÔNG dùng `fast-action` / `fast_social_action` rồi tin là đã thành công mà không đọc lại UI thực tế.');
     buf.writeln('- Trước khi chạm/bấm BẤT KỲ nút nào trên Android: BẮT BUỘC chạy `ui-dump` (và `adb-screenshot` nếu cần xem hình trực quan) để thấy đúng vị trí nút thật và kiểm tra xem có màn hình đăng nhập/checkpoint/popup chặn không.');
-    buf.writeln('- Nếu gặp màn hình yêu cầu đăng nhập Facebook/TikTok, checkpoint, nội dung không khả dụng hoặc không thể thực hiện sau khi thử phương án thay thế: BẮT BUỘC báo thất bại (`FAILED` / `status="failed"`) kèm lý do thật, TUYỆT ĐỐI KHÔNG báo `COMPLETED` giả.');
+    buf.writeln('- Nếu gặp màn hình yêu cầu đăng nhập Facebook/TikTok/YouTube, checkpoint, nội dung không khả dụng hoặc không thể thực hiện sau khi thử phương án thay thế: BẮT BUỘC báo thất bại (`FAILED` / `status="failed"`) kèm lý do thật, TUYỆT ĐỐI KHÔNG báo `COMPLETED` giả.');
     buf.writeln('');
     buf.writeln('CÁC BƯỚC THỰC HIỆN CỤ THỂ:');
 
-    switch (task.taskType) {
+    String buildCommentRule() {
+      if (task.commentStyle == 'fixed' && commentText.isNotEmpty) {
+        final lines = commentText
+            .split(RegExp(r'[\r\n]+'))
+            .map((e) => e.trim())
+            .where((e) => e.isNotEmpty)
+            .toList();
+        if (lines.length > 1) {
+          return 'Chọn ngẫu nhiên 1 câu phù hợp từ danh sách mẫu sau (mỗi bài dùng 1 câu khác nhau, không lặp): ${lines.map((l) => '"$l"').join(' | ')}';
+        }
+        return 'Nhập CHÍNH XÁC nội dung bình luận: "${lines.first}"';
+      }
+      final styleHint = commentText.isNotEmpty ? ' Phong cách/gợi ý bổ sung: "$commentText".' : '';
+      return 'Đọc kỹ tiêu đề/nội dung thật của video hoặc bài viết rồi tự viết 1 bình luận ngắn gọn, tự nhiên bằng tiếng Việt phù hợp với tính cách nhân vật ${persona.name} (${persona.age} tuổi, ${persona.gender}). Không viết chung chung kiểu robot, mỗi bài một câu khác nhau.$styleHint';
+    }
+
+    if (task.isChannelEngage || (task.taskType != 'livestream' && task.taskType != 'post' && effectiveActions.length > 1)) {
+      final wantsWatch = effectiveActions.contains('watch');
+      final wantsSubscribe = effectiveActions.contains('subscribe');
+      final wantsLike = effectiveActions.contains('like');
+      final wantsComment = effectiveActions.contains('comment');
+      final wantsShare = effectiveActions.contains('share');
+      final itemCount = task.targetType == 'post' ? 1 : task.maxItems;
+      final isFeedMode = task.targetType == 'feed';
+      final isChannelMode = task.targetType == 'channel' || task.taskType == 'channel_engage';
+
+      final strategyDirective = switch (task.selectionStrategy) {
+        'random' => 'cuộn danh sách bài/video gần đây và chọn NGẪU NHIÊN $itemCount bài/video khác nhau (để nhiều nhân vật không ùa vào đúng 1 bài)',
+        'uninteracted' => 'ưu tiên chọn $itemCount bài/video CHƯA từng Like/Thả tim (bỏ qua bài đã hiện Đã thích / selected: true)',
+        _ => 'chọn $itemCount bài/video MỚI NHẤT của kênh/trang',
+      };
+
+      if (isDevice) {
+        if (isFeedMode) {
+          buf.writeln('1. Mở ứng dụng $platform trên `$serialHint` (nếu chưa vào bảng tin chính thì mở ứng dụng và chờ 4 giây) rồi chạy `$toolCmd ui-dump --serial $serialHint`. Đóng popup nếu có; nếu gặp màn hình đăng nhập/checkpoint thì báo FAILED ngay.');
+          buf.writeln('2. Lướt bảng tin và tương tác đủ $itemCount bài/video ($strategyDirective).');
+        } else if (isChannelMode) {
+          final targetDesc = targets.isNotEmpty ? targets.join(', ') : task.targetUrl;
+          buf.writeln('1. Truy cập kênh / trang cá nhân / tài khoản mục tiêu `$targetDesc` trên `$serialHint` (nếu là link `https://...` thì mở bằng `am start -a android.intent.action.VIEW -d "<url>"`, nếu chỉ là tên kênh hoặc `@handle` thì mở ứng dụng $platform, bấm kính lúp tìm kiếm và vào đúng trang kênh/tài khoản đó). Chạy `$toolCmd ui-dump --serial $serialHint` xác nhận đã vào đúng trang kênh và không bị yêu cầu đăng nhập.');
+          if (wantsSubscribe) {
+            buf.writeln('2. Ngay tại trang kênh/tài khoản: kiểm tra nút Đăng ký / Subscribe / Theo dõi / Follow trong `ui-dump`. Nếu chưa theo dõi thì bấm bằng `adb-tap` và kiểm chứng nút đổi sang Đã đăng ký / Đang theo dõi.');
+          }
+          buf.writeln('${wantsSubscribe ? 3 : 2}. Mở tab Videos / Shorts / Reels / Bài viết của kênh (nếu cần), $strategyDirective để thực hiện lần lượt từng bài:');
+        } else {
+          buf.writeln('1. Mở bài viết / video `$firstTarget` trên `$serialHint`, chạy `$toolCmd ui-dump --serial $serialHint`, xử lý popup nếu có (gặp màn hình đăng nhập -> báo FAILED ngay).');
+          buf.writeln('2. Thực hiện đủ tổ hợp hành động sau trên bài viết/video này:');
+        }
+
+        int sub = 1;
+        if (wantsWatch) {
+          buf.writeln('   ${sub++}) XEM TỰ NHIÊN: Duy trì xem video / đọc bài viết khoảng 15-30 giây để đọc tiêu đề và nội dung thực tế trước khi tương tác.');
+        }
+        if (wantsLike) {
+          buf.writeln('   ${sub++}) BẤM LIKE / TIM: Tìm nút Like / Thích / Thả tim trong `ui-dump`. Nếu chưa thích (`selected != true`) thì bấm bằng `$toolCmd adb-tap --serial $serialHint --x <cx> --y <cy>`, chờ 2 giây rồi `ui-dump` lại xác nhận đã chuyển trạng thái đã thích.');
+        }
+        if (wantsComment) {
+          buf.writeln('   ${sub++}) BÌNH LUẬN: Mở khung bình luận từ `ui-dump`, chạm vào ô `EditText`, nhập chữ bằng `$toolCmd adb-type` theo chỉ dẫn: ${buildCommentRule()} -> Tìm đúng nút Gửi/Đăng trong `ui-dump` và bấm -> chờ 4 giây rồi `ui-dump` xác nhận bình luận đã hiển thị công khai.');
+        }
+        if (wantsShare) {
+          buf.writeln('   ${sub++}) CHIA SẺ: Nếu cần chia sẻ/sao chép liên kết, bấm nút Chia sẻ và thực hiện gọn gàng.');
+        }
+        if (isChannelMode && itemCount > 1) {
+          buf.writeln('   -> Sau khi xong bài hiện tại, bấm Back quay lại danh sách video/bài viết của kênh và tiếp tục cho đủ $itemCount bài (nếu có nhiều kênh mục tiêu thì xử lý lần lượt).');
+        }
+        buf.writeln('Cuối cùng, tổng hợp bằng chứng thật gồm tên/tiêu đề các bài đã tương tác, trạng thái Like và nội dung bình luận đã gửi.');
+      } else {
+        if (isFeedMode) {
+          buf.writeln('1. Mở trình duyệt của nhân vật ${persona.effectiveEntryKey} tới bảng tin chính của $platform (`open_profile_browser` / `browser_navigate`), gọi `browser_snapshot` xác nhận đã đăng nhập.');
+          buf.writeln('2. Lướt bảng tin và tương tác đủ $itemCount bài/video ($strategyDirective).');
+        } else if (isChannelMode) {
+          final targetDesc = targets.isNotEmpty ? targets.join(', ') : task.targetUrl;
+          buf.writeln('1. Mở trình duyệt của nhân vật ${persona.effectiveEntryKey} tới kênh/tài khoản `$targetDesc` (nếu là `@handle`/tên kênh thì vào $platform tìm đúng kênh đó). Gọi `browser_snapshot` kiểm tra đã đăng nhập và vào đúng trang kênh.');
+          if (wantsSubscribe) {
+            buf.writeln('2. Kiểm tra nút Đăng ký / Subscribe / Follow tại trang kênh; nếu chưa bấm thì bấm và xác nhận đổi trạng thái.');
+          }
+          buf.writeln('${wantsSubscribe ? 3 : 2}. Chuyển sang tab Videos / Shorts / Bài viết của kênh, $strategyDirective và thực hiện lần lượt trên từng bài:');
+        } else {
+          buf.writeln('1. Mở trình duyệt của nhân vật ${persona.effectiveEntryKey} tới `$firstTarget`, gọi `browser_snapshot` kiểm tra đã đăng nhập.');
+          buf.writeln('2. Thực hiện đầy đủ các hành động sau:');
+        }
+
+        int sub = 1;
+        if (wantsWatch) {
+          buf.writeln('   ${sub++}) XEM TỰ NHIÊN: Chờ xem video / đọc nội dung bài viết bằng `browser_wait` (15-25 giây) để nắm đúng chủ đề.');
+        }
+        if (wantsLike) {
+          buf.writeln('   ${sub++}) BẤM LIKE / TIM: Bấm nút Like / Thả tim nếu chưa thích và `browser_snapshot` xác nhận nút đã ở trạng thái đã thích (`aria-pressed="true"` / `Đã thích`).');
+        }
+        if (wantsComment) {
+          buf.writeln('   ${sub++}) BÌNH LUẬN: Mở khung bình luận, nhập nội dung theo chỉ dẫn: ${buildCommentRule()} -> Gửi -> `browser_wait` + `browser_snapshot` xác nhận bình luận đã hiển thị công khai.');
+        }
+        if (wantsShare) {
+          buf.writeln('   ${sub++}) CHIA SẺ: Thực hiện bấm chia sẻ nếu cần.');
+        }
+        buf.writeln('Gọi `browser_screenshot` lưu bằng chứng và liệt kê rõ tiêu đề các bài + nội dung đã bình luận.');
+      }
+    } else {
+      switch (task.taskType) {
       case 'like':
         if (isDevice) {
           buf.writeln('1. Kiểm tra màn hình hiện tại trên `$serialHint` bằng `$toolCmd ui-dump --serial $serialHint` (nếu app $platform chưa mở đúng link `${task.targetUrl}`, mở bằng `$adbCmd -s $serialHint shell am start -a android.intent.action.VIEW -d "${task.targetUrl}"` rồi chờ 5 giây và chạy lại `ui-dump`).');
@@ -479,6 +610,7 @@ class ScheduleProvider extends ChangeNotifier {
           buf.writeln('3. Chờ khung soạn bài đóng và bài viết xuất hiện trên trang (`browser_wait` + `browser_snapshot` + `browser_screenshot`).');
         }
         break;
+      }
     }
 
     buf.writeln('');
@@ -548,7 +680,16 @@ class ScheduleProvider extends ChangeNotifier {
     notifyListeners();
   }
 
-  /// Lấy danh sách nhiệm vụ của ngày đang chọn
+  /// Sắp xếp công việc mới nhất lên đầu (ưu tiên giờ thực hiện mới nhất, sau đó đến thời điểm tạo và ID mới hơn).
+  static int compareNewestFirst(ScheduleTaskModel a, ScheduleTaskModel b) {
+    final byTime = b.scheduledTime.compareTo(a.scheduledTime);
+    if (byTime != 0) return byTime;
+    final byCreated = b.createdAt.compareTo(a.createdAt);
+    if (byCreated != 0) return byCreated;
+    return (b.id ?? 0).compareTo(a.id ?? 0);
+  }
+
+  /// Lấy danh sách nhiệm vụ của ngày đang chọn (mới nhất lên đầu)
   List<ScheduleTaskModel> get tasksForSelectedDate {
     return _tasks.where((t) {
       final isSameDay = t.scheduledTime.year == _selectedDate.year &&
@@ -560,7 +701,8 @@ class ScheduleProvider extends ChangeNotifier {
       if (_filterStatus != 'all' && t.status != _filterStatus) return false;
 
       return true;
-    }).toList();
+    }).toList()
+      ..sort(compareNewestFirst);
   }
 
   /// Danh sách tất cả các ngày có tác vụ trong tháng
@@ -578,7 +720,7 @@ class ScheduleProvider extends ChangeNotifier {
     _isLoading = true;
     notifyListeners();
     try {
-      _tasks = await _dbService.getScheduleTasks();
+      _tasks = (await _dbService.getScheduleTasks())..sort(compareNewestFirst);
       if (recoverInterrupted) {
         await recoverInterruptedTasks();
       }
@@ -603,6 +745,8 @@ class ScheduleProvider extends ChangeNotifier {
       if (isLiveInProcess) {
         if (!onlyExpiredThreshold) continue;
         if (_queuedTaskIds.contains(task.id)) continue;
+        // Tác vụ Người dẫn đường đặt thời lượng = 0 chạy liên tục cho tới khi người dùng tự dừng tay
+        if (task.isContinuousClicker) continue;
         final refStart = task.startedAt ?? task.scheduledTime;
         if (now.difference(refStart) < stuckRunningThreshold) continue;
         // Quá ngưỡng treo: đánh dấu hủy phiên treo để giải phóng
@@ -668,17 +812,48 @@ class ScheduleProvider extends ChangeNotifier {
     required String taskType,
     String executionMode = 'device',
     required String targetUrl,
+    String targetType = 'post',
+    List<String> actions = const [],
+    int maxItems = 1,
+    String selectionStrategy = 'latest',
+    String recurrenceRule = 'once',
+    String commentStyle = 'ai_contextual',
     String? commentContent,
+    String? clickerScenarioName,
+    String clickerScenarioType = 'auto',
+    String? clickerBackupPath,
+    int clickerDurationSeconds = 120,
+    String? clickerBroadcastAction,
+    bool clickerHideMenu = false,
     required List<String> personaIps,
     required DateTime scheduledTime,
     int maxRetries = 3,
   }) async {
+    final isClicker = taskType == 'smart_clicker';
     final task = ScheduleTaskModel(
       title: title.trim(),
       taskType: taskType,
-      executionMode: executionMode,
+      executionMode: isClicker ? 'device' : executionMode,
       targetUrl: targetUrl.trim(),
+      targetType: targetType,
+      actions: actions,
+      maxItems: maxItems.clamp(1, 50),
+      selectionStrategy: selectionStrategy,
+      recurrenceRule: recurrenceRule,
+      commentStyle: commentStyle,
       commentContent: commentContent?.trim(),
+      clickerScenarioName: (clickerScenarioName != null && clickerScenarioName.trim().isNotEmpty)
+          ? clickerScenarioName.trim()
+          : null,
+      clickerScenarioType: clickerScenarioType.trim().isEmpty ? 'auto' : clickerScenarioType.trim().toLowerCase(),
+      clickerBackupPath: (clickerBackupPath != null && clickerBackupPath.trim().isNotEmpty)
+          ? clickerBackupPath.trim()
+          : null,
+      clickerDurationSeconds: clickerDurationSeconds < 0 ? 0 : clickerDurationSeconds,
+      clickerBroadcastAction: (clickerBroadcastAction != null && clickerBroadcastAction.trim().isNotEmpty)
+          ? clickerBroadcastAction.trim()
+          : null,
+      clickerHideMenu: clickerHideMenu,
       personaIps: personaIps,
       scheduledTime: scheduledTime,
       status: 'pending',
@@ -689,21 +864,33 @@ class ScheduleProvider extends ChangeNotifier {
     if (id > 0) {
       final savedTask = task.copyWith(id: id);
       _tasks.add(savedTask);
-      _tasks.sort((a, b) => a.scheduledTime.compareTo(b.scheduledTime));
+      _tasks.sort(compareNewestFirst);
       notifyListeners();
       return true;
     }
     return false;
   }
 
-  /// Chỉnh sửa thông tin tác vụ hẹn giờ đã tạo (tiêu đề, loại, chế độ, URL, bình luận, nhân vật, thời gian)
+  /// Chỉnh sửa thông tin tác vụ hẹn giờ đã tạo (tiêu đề, loại, chế độ, URL, bình luận, kịch bản AutoClicker, nhân vật, thời gian)
   Future<bool> updateTask({
     required ScheduleTaskModel existing,
     required String title,
     required String taskType,
     required String executionMode,
     required String targetUrl,
+    String? targetType,
+    List<String>? actions,
+    int? maxItems,
+    String? selectionStrategy,
+    String? recurrenceRule,
+    String? commentStyle,
     String? commentContent,
+    String? clickerScenarioName,
+    String clickerScenarioType = 'auto',
+    String? clickerBackupPath,
+    int clickerDurationSeconds = 120,
+    String? clickerBroadcastAction,
+    bool clickerHideMenu = false,
     required List<String> personaIps,
     required DateTime scheduledTime,
     bool resetToPending = false,
@@ -722,12 +909,32 @@ class ScheduleProvider extends ChangeNotifier {
     final shouldResetPending = resetToPending ||
         (isRescheduledFuture && (latest.status == 'failed' || latest.status == 'partial' || latest.status == 'cancelled'));
 
+    final isClicker = taskType == 'smart_clicker';
+    final cleanScenarioName = clickerScenarioName?.trim() ?? '';
+    final cleanBackupPath = clickerBackupPath?.trim() ?? '';
+    final cleanBroadcast = clickerBroadcastAction?.trim() ?? '';
+
     final updated = latest.copyWith(
       title: title.trim(),
       taskType: taskType,
-      executionMode: executionMode,
+      executionMode: isClicker ? 'device' : executionMode,
       targetUrl: targetUrl.trim(),
+      targetType: targetType ?? latest.targetType,
+      actions: actions ?? latest.actions,
+      maxItems: maxItems != null ? maxItems.clamp(1, 50) : latest.maxItems,
+      selectionStrategy: selectionStrategy ?? latest.selectionStrategy,
+      recurrenceRule: recurrenceRule ?? latest.recurrenceRule,
+      commentStyle: commentStyle ?? latest.commentStyle,
       commentContent: (commentContent != null && commentContent.trim().isNotEmpty) ? commentContent.trim() : null,
+      clickerScenarioName: cleanScenarioName.isNotEmpty ? cleanScenarioName : null,
+      clearClickerScenarioName: cleanScenarioName.isEmpty,
+      clickerScenarioType: clickerScenarioType.trim().isEmpty ? 'auto' : clickerScenarioType.trim().toLowerCase(),
+      clickerBackupPath: cleanBackupPath.isNotEmpty ? cleanBackupPath : null,
+      clearClickerBackupPath: cleanBackupPath.isEmpty,
+      clickerDurationSeconds: clickerDurationSeconds < 0 ? 0 : clickerDurationSeconds,
+      clickerBroadcastAction: cleanBroadcast.isNotEmpty ? cleanBroadcast : null,
+      clearClickerBroadcastAction: cleanBroadcast.isEmpty,
+      clickerHideMenu: clickerHideMenu,
       personaIps: personaIps,
       completedIps: keptCompleted,
       failedIps: keptFailed,
@@ -746,7 +953,7 @@ class ScheduleProvider extends ChangeNotifier {
       final idx = _tasks.indexWhere((t) => t.id == updated.id);
       if (idx != -1) {
         _tasks[idx] = updated;
-        _tasks.sort((a, b) => a.scheduledTime.compareTo(b.scheduledTime));
+        _tasks.sort(compareNewestFirst);
         notifyListeners();
       }
     }
@@ -765,6 +972,47 @@ class ScheduleProvider extends ChangeNotifier {
       notifyListeners();
     }
     return success;
+  }
+
+  /// Tự động tạo phiên chạy kế tiếp khi một tác vụ lặp lại (`daily` / `every_6h` / `every_12h` / `weekly`) hoàn tất.
+  Future<void> _scheduleNextRecurringOccurrenceIfNeeded(
+    ScheduleTaskModel finishedTask,
+    DateTime referenceNow,
+  ) async {
+    if (!finishedTask.isRecurring) return;
+    final nextTime = finishedTask.computeNextOccurrence(referenceNow);
+    if (nextTime == null) return;
+
+    // Tránh tạo trùng nếu đã có phiên chờ tương đương trong vòng 1 phút
+    final alreadyExists = _tasks.any((t) =>
+        t.status == 'pending' &&
+        t.title == finishedTask.title &&
+        t.recurrenceRule == finishedTask.recurrenceRule &&
+        t.scheduledTime.difference(nextTime).inMinutes.abs() <= 1);
+    if (alreadyExists) return;
+
+    await createTask(
+      title: finishedTask.title,
+      taskType: finishedTask.taskType,
+      executionMode: finishedTask.executionMode,
+      targetUrl: finishedTask.targetUrl,
+      targetType: finishedTask.targetType,
+      actions: List<String>.from(finishedTask.actions),
+      maxItems: finishedTask.maxItems,
+      selectionStrategy: finishedTask.selectionStrategy,
+      recurrenceRule: finishedTask.recurrenceRule,
+      commentStyle: finishedTask.commentStyle,
+      commentContent: finishedTask.commentContent,
+      clickerScenarioName: finishedTask.clickerScenarioName,
+      clickerScenarioType: finishedTask.clickerScenarioType,
+      clickerBackupPath: finishedTask.clickerBackupPath,
+      clickerDurationSeconds: finishedTask.clickerDurationSeconds,
+      clickerBroadcastAction: finishedTask.clickerBroadcastAction,
+      clickerHideMenu: finishedTask.clickerHideMenu,
+      personaIps: List<String>.from(finishedTask.personaIps),
+      scheduledTime: nextTime,
+      maxRetries: finishedTask.maxRetries,
+    );
   }
 
   Future<bool> _persistTask(ScheduleTaskModel updated) async {
@@ -952,18 +1200,30 @@ class ScheduleProvider extends ChangeNotifier {
     required String serial,
     required String targetUrl,
   }) async {
-    final url = targetUrl.trim();
-    if (url.isEmpty) return;
-    final lower = url.toLowerCase();
-    final List<String> args = ['-s', serial, 'shell', 'am', 'start', '-a', 'android.intent.action.VIEW', '-d', url];
+    final firstLine = targetUrl
+        .split(RegExp(r'[\r\n]+'))
+        .map((s) => s.trim())
+        .firstWhere((s) => s.isNotEmpty, orElse: () => '');
+    if (firstLine.isEmpty) return;
+    if (!firstLine.startsWith('http://') && !firstLine.startsWith('https://')) {
+      return;
+    }
+    final lower = firstLine.toLowerCase();
+    final List<String> args = ['-s', serial, 'shell', 'am', 'start', '-a', 'android.intent.action.VIEW', '-d', firstLine];
+    String? targetPkg;
     if (lower.contains('facebook.com') || lower.contains('fb.watch') || lower.contains('fb.com')) {
-      final fbRes = await Process.run(adbExe, [...args, 'com.facebook.katana']).timeout(const Duration(seconds: 8));
-      if (fbRes.exitCode != 0 || fbRes.stderr.toString().toLowerCase().contains('error')) {
-        await Process.run(adbExe, args).timeout(const Duration(seconds: 8));
-      }
+      targetPkg = 'com.facebook.katana';
     } else if (lower.contains('tiktok.com')) {
-      final ttRes = await Process.run(adbExe, [...args, 'com.zhiliaoapp.musically']).timeout(const Duration(seconds: 8));
-      if (ttRes.exitCode != 0 || ttRes.stderr.toString().toLowerCase().contains('error')) {
+      targetPkg = 'com.zhiliaoapp.musically';
+    } else if (lower.contains('youtube.com') || lower.contains('youtu.be')) {
+      targetPkg = 'com.google.android.youtube';
+    } else if (lower.contains('instagram.com')) {
+      targetPkg = 'com.instagram.android';
+    }
+
+    if (targetPkg != null) {
+      final res = await Process.run(adbExe, [...args, targetPkg]).timeout(const Duration(seconds: 8));
+      if (res.exitCode != 0 || res.stderr.toString().toLowerCase().contains('error')) {
         await Process.run(adbExe, args).timeout(const Duration(seconds: 8));
       }
     } else {
@@ -987,6 +1247,8 @@ class ScheduleProvider extends ChangeNotifier {
       workingDir: scopeWorkingDir,
       persistToChatDb: false,
       suppressFailureNotification: true,
+      tracePersonaKey: persona.effectiveEntryKey,
+      tracePersonaName: persona.name,
       onStatus: onStatus,
       isCancelled: isCancelled,
     );
@@ -1008,8 +1270,10 @@ class ScheduleProvider extends ChangeNotifier {
     VoidCallback? onLockAttempted,
   }) async {
     final key = persona.effectiveEntryKey;
-    final isDeviceMode = taskSnapshot.executionMode == 'device';
-    final lockKeys = resourceLockKeysForPersona(persona, taskSnapshot.executionMode);
+    final isSmartClicker = taskSnapshot.isSmartClicker;
+    final effectiveMode = isSmartClicker ? 'device' : taskSnapshot.executionMode;
+    final isDeviceMode = effectiveMode == 'device';
+    final lockKeys = resourceLockKeysForPersona(persona, effectiveMode);
     bool lockCallbackFired = false;
 
     void notifyLockAttempted() {
@@ -1024,8 +1288,10 @@ class ScheduleProvider extends ChangeNotifier {
     _ResourceLease? lease;
     bool acquiredDeviceSlot = false;
     bool personaSucceeded = false;
-    bool shouldManageRealDeviceLifecycle =
-        isDeviceMode && deviceTaskRunnerOverride == null && aiTaskRunnerOverride == null;
+    bool shouldManageRealDeviceLifecycle = isDeviceMode &&
+        deviceTaskRunnerOverride == null &&
+        aiTaskRunnerOverride == null &&
+        smartClickerTaskRunnerOverride == null;
 
     try {
       // 1. Khóa tài nguyên theo đúng profile + thiết bị (FIFO) để tránh xung đột khi chạy trùng
@@ -1068,13 +1334,27 @@ class ScheduleProvider extends ChangeNotifier {
       }
 
       _queuedTaskIds.remove(taskId);
-      // Làm mới startedAt sau khi đã thực sự có khóa (tránh thời gian xếp hàng bị tính nhầm là treo)
+      // Làm mới startedAt và xóa thông báo "Đang xếp hàng" sau khi đã thực sự có khóa
       final refreshed = (getTaskById(taskId) ?? taskSnapshot).copyWith(
         startedAt: DateTime.now(),
+        resultNote: '[${persona.name}] Đã nhận quyền điều khiển thiết bị, bắt đầu chạy ${isSmartClicker ? SmartAutoClickerService.displayAppName : taskSnapshot.taskType}...',
       );
       await _persistTask(refreshed);
 
-      final timeout = isDeviceMode ? perPersonaDeviceTimeout : perPersonaBrowserTimeout;
+      final isContinuousSmartClicker = isSmartClicker && refreshed.clickerDurationSeconds == 0;
+      final baseTimeout = isDeviceMode ? perPersonaDeviceTimeout : perPersonaBrowserTimeout;
+      final timeout = isSmartClicker
+          ? Duration(
+              seconds: (refreshed.clickerDurationSeconds + 180) > baseTimeout.inSeconds
+                  ? (refreshed.clickerDurationSeconds + 180)
+                  : baseTimeout.inSeconds,
+            )
+          : (refreshed.isChannelEngage && refreshed.maxItems > 1)
+              ? Duration(
+                  seconds: (baseTimeout.inSeconds + (refreshed.maxItems - 1) * 90)
+                      .clamp(baseTimeout.inSeconds, 1500),
+                )
+              : baseTimeout;
 
       Future<void> runCoreWork() async {
         // Nhánh tương thích với unit test cũ dùng override trực tiếp
@@ -1088,6 +1368,97 @@ class ScheduleProvider extends ChangeNotifier {
           final ok = await browserLauncherOverride!(persona, refreshed, effectiveServer);
           if (!ok) {
             throw Exception('Trình duyệt không khởi chạy thành công');
+          }
+          return;
+        }
+
+        // Nhánh thực thi bằng Smart-AutoClicker trực tiếp trên thiết bị Android (ADB Remote Bridge)
+        if (isSmartClicker) {
+          String resolvedAdbSerial = 'test-serial';
+          String resolvedAdbPath = 'adb';
+
+          if (smartClickerTaskRunnerOverride == null) {
+            _updateLiveResultNote(taskId, '[${persona.name}] Đang chuẩn bị thiết bị Android cho ${SmartAutoClickerService.displayAppName}...');
+            await _socks5Service.ensureDeviceCapacity(maxConcurrent: maxDeviceSlots, exemptIps: [key]);
+            final launched = await _socks5Service.launchPersonaDevice(
+              ip: persona.ip,
+              entryKey: key,
+              server: effectiveServer,
+              deviceType: persona.deviceType,
+              avdName: persona.avdName,
+              remoteDeviceAddress: persona.useExternalDevice ? persona.externalDeviceAddress : null,
+              // Quy tắc: bật Smart-AutoClicker trước rồi runScheduledScenario mới mở ứng dụng/link mục tiêu sau
+              startUrl: null,
+              skipAutoClickerAutoStart: true,
+            );
+            if (!launched) {
+              throw Exception('Không thể khởi chạy thiết bị Android cho ${persona.name}');
+            }
+            if (isCancelled()) return;
+            _updateLiveResultNote(taskId, '[${persona.name}] Đang chờ thiết bị Android sẵn sàng qua ADB...');
+            final bootedSerial = await _waitForDeviceBootReady(persona, isCancelled: isCancelled);
+            if (isCancelled()) return;
+            if (bootedSerial == null || bootedSerial.isEmpty) {
+              throw Exception('Thiết bị Android cho ${persona.name} không phản hồi ADB sau khi khởi chạy.');
+            }
+            resolvedAdbSerial = bootedSerial;
+            resolvedAdbPath = await _adbManagerService.resolveAdbPath();
+            await Future.delayed(const Duration(seconds: 2));
+            if (isCancelled()) return;
+          }
+
+          DateTime lastUiStatusPush = DateTime.fromMillisecondsSinceEpoch(0);
+          void pushStatus(String status) {
+            final now = DateTime.now();
+            if (now.difference(lastUiStatusPush) >= const Duration(milliseconds: 1000)) {
+              lastUiStatusPush = now;
+              _updateLiveResultNote(taskId, '[${persona.name}] $status');
+            }
+          }
+
+          final clickerResult = smartClickerTaskRunnerOverride != null
+              ? await smartClickerTaskRunnerOverride!(
+                  persona: persona,
+                  task: refreshed,
+                  adbSerial: resolvedAdbSerial,
+                  adbPath: resolvedAdbPath,
+                  onStatus: pushStatus,
+                  isCancelled: isCancelled,
+                )
+              : await _smartAutoClickerService.runScheduledScenario(
+                  serial: resolvedAdbSerial,
+                  adbExeOverride: resolvedAdbPath,
+                  scenarioName: refreshed.clickerScenarioName,
+                  scenarioType: refreshed.clickerScenarioType,
+                  backupZipPath: refreshed.clickerBackupPath,
+                  targetUrl: refreshed.targetUrl,
+                  broadcastAction: refreshed.clickerBroadcastAction,
+                  requestedActions: refreshed.actions,
+                  commentStyle: refreshed.commentStyle,
+                  commentContent: refreshed.commentContent,
+                  durationSeconds: refreshed.clickerDurationSeconds,
+                  hideMenu: refreshed.clickerHideMenu,
+                  personaKey: persona.effectiveEntryKey,
+                  personaName: persona.name,
+                  personaDescription:
+                      '${persona.name} (${persona.age} tuổi, ${persona.gender}${persona.bio.trim().isNotEmpty ? ", ${persona.bio.trim()}" : ""})',
+                  onStatus: pushStatus,
+                  isCancelled: isCancelled,
+                );
+
+          if (isCancelled() || clickerResult.cancelled) {
+            return;
+          }
+          if (!clickerResult.completed) {
+            throw Exception(
+              clickerResult.failureReason?.trim().isNotEmpty == true
+                  ? clickerResult.failureReason!.trim()
+                  : '${SmartAutoClickerService.displayAppName} không hoàn thành kịch bản.',
+            );
+          }
+          final ev = clickerResult.evidence?.trim() ?? '';
+          if (ev.isNotEmpty) {
+            verifiedEvidences.add('${persona.name}: $ev');
           }
           return;
         }
@@ -1113,6 +1484,7 @@ class ScheduleProvider extends ChangeNotifier {
               avdName: persona.avdName,
               remoteDeviceAddress: persona.useExternalDevice ? persona.externalDeviceAddress : null,
               startUrl: refreshed.targetUrl,
+              skipAutoClickerAutoStart: true,
             );
             if (!launched) {
               throw Exception('Không thể khởi chạy thiết bị Android cho ${persona.name}');
@@ -1206,9 +1578,36 @@ class ScheduleProvider extends ChangeNotifier {
         if (ev.isNotEmpty) {
           verifiedEvidences.add('${persona.name}: $ev');
         }
+
+        // Sau khi AI Agent hoàn tất thao tác thật trên thiết bị Android -> tự rút trích kiến thức UI để nạp cho Smart-AutoClicker
+        if (isDeviceMode &&
+            aiTaskRunnerOverride == null &&
+            resolvedAdbSerial != null &&
+            resolvedAdbSerial.isNotEmpty &&
+            !isCancelled()) {
+          try {
+            _updateLiveResultNote(
+              taskId,
+              '[${persona.name}] AI đang rút trích kiến thức sử dụng ứng dụng để nạp cho ${SmartAutoClickerService.displayAppName}...',
+            );
+            await SmartScenarioBuilderService()
+                .learnFromAiDeviceSession(
+                  serial: resolvedAdbSerial,
+                  adbExeOverride: resolvedAdbPath,
+                  hintUrlOrText: refreshed.targetUrl,
+                  personaKey: key,
+                  personaName: persona.name,
+                )
+                .timeout(const Duration(seconds: 25));
+          } catch (_) {}
+        }
       }
 
-      await runCoreWork().timeout(timeout);
+      if (isContinuousSmartClicker) {
+        await runCoreWork();
+      } else {
+        await runCoreWork().timeout(timeout);
+      }
 
       if (isCancelled()) return;
 
@@ -1431,6 +1830,7 @@ class ScheduleProvider extends ChangeNotifier {
           resultNote: 'Hoàn tất 100% cho toàn bộ $totalCount/$totalCount nhân vật lúc $timeStr.$evidenceSummary',
         );
         await _persistTask(current);
+        await _scheduleNextRecurringOccurrenceIfNeeded(current, now);
         return current;
       }
 

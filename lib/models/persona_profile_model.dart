@@ -27,6 +27,11 @@ class PersonaProfile {
   final Map<String, dynamic>? automationMacros; // Bộ nhớ macro tự động hóa riêng biệt của nhân vật
   final String? browserProfileId; // ID profile của trình duyệt hệ thống gắn với nhân vật ('Default', 'Profile 1'...)
   final String? browserProfileName; // Tên hiển thị của profile trình duyệt đã gắn (cache tên để hiển thị nhanh)
+  final bool autoRunSmartClicker; // Tự động cài, cấp quyền và chạy Smart-AutoClicker khi mở thiết bị AVD/Android
+  final String? clickerScenarioName; // Tên kịch bản Smart-AutoClicker tự chạy trên thiết bị này
+  final String? clickerBackupPath; // Đường dẫn tệp .zip kịch bản đồng bộ riêng cho thiết bị này
+  final String? clickerTargetAppOrUrl; // Package ứng dụng (vd: com.facebook.katana) hoặc URL mở trước khi chạy
+  final bool clickerHideMenu; // Ẩn thanh menu nổi Smart-AutoClicker khi tự chạy
 
   PersonaProfile({
     required this.ip,
@@ -50,6 +55,11 @@ class PersonaProfile {
     this.automationMacros,
     this.browserProfileId,
     this.browserProfileName,
+    this.autoRunSmartClicker = true,
+    this.clickerScenarioName,
+    this.clickerBackupPath,
+    this.clickerTargetAppOrUrl,
+    this.clickerHideMenu = false,
   }) : entryKey = entryKey ?? ip;
 
   PersonaProfile copyWith({
@@ -74,12 +84,20 @@ class PersonaProfile {
     Map<String, dynamic>? automationMacros,
     String? browserProfileId,
     String? browserProfileName,
+    bool? autoRunSmartClicker,
+    String? clickerScenarioName,
+    String? clickerBackupPath,
+    String? clickerTargetAppOrUrl,
+    bool? clickerHideMenu,
     bool clearSmsOrderId = false,
     bool clearAvdName = false,
     bool clearPhoneNumber = false,
     bool clearEmail = false,
     bool clearAvatarUrl = false,
     bool clearBrowserProfile = false,
+    bool clearClickerScenarioName = false,
+    bool clearClickerBackupPath = false,
+    bool clearClickerTargetAppOrUrl = false,
   }) {
     return PersonaProfile(
       ip: ip ?? this.ip,
@@ -103,6 +121,11 @@ class PersonaProfile {
       automationMacros: automationMacros ?? this.automationMacros,
       browserProfileId: clearBrowserProfile ? null : (browserProfileId ?? this.browserProfileId),
       browserProfileName: clearBrowserProfile ? null : (browserProfileName ?? this.browserProfileName),
+      autoRunSmartClicker: autoRunSmartClicker ?? this.autoRunSmartClicker,
+      clickerScenarioName: clearClickerScenarioName ? null : (clickerScenarioName ?? this.clickerScenarioName),
+      clickerBackupPath: clearClickerBackupPath ? null : (clickerBackupPath ?? this.clickerBackupPath),
+      clickerTargetAppOrUrl: clearClickerTargetAppOrUrl ? null : (clickerTargetAppOrUrl ?? this.clickerTargetAppOrUrl),
+      clickerHideMenu: clickerHideMenu ?? this.clickerHideMenu,
     );
   }
 
@@ -128,6 +151,11 @@ class PersonaProfile {
     'automation_macros': automationMacros,
     'browser_profile_id': browserProfileId,
     'browser_profile_name': browserProfileName,
+    'auto_run_smart_clicker': autoRunSmartClicker ? 1 : 0,
+    'clicker_scenario_name': clickerScenarioName,
+    'clicker_backup_path': clickerBackupPath,
+    'clicker_target_app_or_url': clickerTargetAppOrUrl,
+    'clicker_hide_menu': clickerHideMenu ? 1 : 0,
   };
 
   factory PersonaProfile.fromJson(Map<String, dynamic> json) {
@@ -138,6 +166,17 @@ class PersonaProfile {
 
     final rawBrowserProfileId = json['browser_profile_id']?.toString().trim();
     final rawBrowserProfileName = json['browser_profile_name']?.toString().trim();
+    final rawAutoRunClicker = json['auto_run_smart_clicker'];
+    final autoRunClicker = rawAutoRunClicker == null
+        ? true
+        : (rawAutoRunClicker == 1 || rawAutoRunClicker == true || rawAutoRunClicker.toString().toLowerCase() == 'true');
+    final rawClickerScenario = json['clicker_scenario_name']?.toString().trim();
+    final rawClickerBackup = json['clicker_backup_path']?.toString().trim();
+    final rawClickerTarget = json['clicker_target_app_or_url']?.toString().trim();
+    final rawClickerHideMenu = json['clicker_hide_menu'];
+    final clickerHideMenu = rawClickerHideMenu == 1 ||
+        rawClickerHideMenu == true ||
+        rawClickerHideMenu?.toString().toLowerCase() == 'true';
 
     return PersonaProfile(
       ip: json['ip']?.toString() ?? '',
@@ -161,6 +200,11 @@ class PersonaProfile {
       automationMacros: parsedMacros,
       browserProfileId: (rawBrowserProfileId != null && rawBrowserProfileId.isNotEmpty) ? rawBrowserProfileId : null,
       browserProfileName: (rawBrowserProfileName != null && rawBrowserProfileName.isNotEmpty) ? rawBrowserProfileName : null,
+      autoRunSmartClicker: autoRunClicker,
+      clickerScenarioName: (rawClickerScenario != null && rawClickerScenario.isNotEmpty) ? rawClickerScenario : null,
+      clickerBackupPath: (rawClickerBackup != null && rawClickerBackup.isNotEmpty) ? rawClickerBackup : null,
+      clickerTargetAppOrUrl: (rawClickerTarget != null && rawClickerTarget.isNotEmpty) ? rawClickerTarget : null,
+      clickerHideMenu: clickerHideMenu,
     );
   }
 }

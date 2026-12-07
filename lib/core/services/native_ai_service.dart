@@ -6,12 +6,14 @@ import '../../models/attachment_item.dart';
 import '../../models/chat_message.dart';
 import '../../models/server_model.dart';
 import 'adb_manager_service.dart';
+import 'ai_action_trace_service.dart';
 import 'browser_cdp_service.dart';
 import 'cli_automation_bridge_service.dart';
 import 'task_notification_service.dart';
 import 'database_service.dart';
 import 'local_config_service.dart';
 import 'persona_service.dart';
+import 'smart_scenario_builder_service.dart';
 import 'socks5_proxy_service.dart';
 
 class AiTaskExecutionResult {
@@ -108,6 +110,8 @@ CÁC NGUYÊN TẮC HOẠT ĐỘNG:
     bool suppressFailureNotification = true,
     int? maxTurnsOverride,
     int? maxNudgesOverride,
+    String? tracePersonaKey,
+    String? tracePersonaName,
     void Function(String status)? onStatus,
     void Function(ToolExecutionItem tool)? onTool,
     bool Function()? isCancelled,
@@ -159,6 +163,8 @@ CÁC NGUYÊN TẮC HOẠT ĐỘNG:
       suppressFailureNotification: suppressFailureNotification,
       maxTurnsOverride: maxTurnsOverride,
       maxNudgesOverride: maxNudgesOverride,
+      tracePersonaKey: tracePersonaKey,
+      tracePersonaName: tracePersonaName,
       onToken: (_) => checkCancel(),
       onStatus: (status) {
         checkCancel();
@@ -218,6 +224,8 @@ CÁC NGUYÊN TẮC HOẠT ĐỘNG:
     void Function(AiTaskExecutionResult result)? onResult,
     int? maxTurnsOverride,
     int? maxNudgesOverride,
+    String? tracePersonaKey,
+    String? tracePersonaName,
     required void Function(String token) onToken,
     required void Function(String status) onStatus,
     required void Function(ToolExecutionItem tool) onTool,
@@ -858,6 +866,10 @@ CÁC NGUYÊN TẮC HOẠT ĐỘNG:
         String finalReply = '';
         final streamedBuffer = StringBuffer();
         final allExecutedTools = <ToolExecutionItem>[];
+        final touchedAdbSerials = <String>{};
+        final traceService = AiActionTraceService();
+        final traceSession = AiActionTraceSession();
+        final serialPersonaMap = <String, ({String key, String? name})>{};
         int turnCount = 0;
         final maxTurns = (maxTurnsOverride ?? (int.tryParse('${cfg['agent_max_turns'] ?? ''}') ?? 80)).clamp(10, 400);
         final maxNudges = (maxNudgesOverride ?? (int.tryParse('${cfg['agent_max_continue_nudges'] ?? ''}') ?? 6)).clamp(1, 30);
@@ -1272,6 +1284,36 @@ CÁC NGUYÊN TẮC HOẠT ĐỘNG:
                       break;
                     }
                     for (final tip in closeDevIps) {
+                      final runningSerial = await _socks5Service.getRunningDeviceSerialForIp(tip);
+                      if (runningSerial != null &&
+                          runningSerial.isNotEmpty &&
+                          (traceSession.hasRecordedStepsFor(runningSerial) ||
+                              touchedAdbSerials.contains(runningSerial))) {
+                        touchedAdbSerials.remove(runningSerial);
+                        final persona = _personaService.getPersona(tip);
+                        try {
+                          if (traceSession.hasRecordedStepsFor(runningSerial)) {
+                            await traceService
+                                .finalizeAndLearnFromTrace(
+                                  session: traceSession,
+                                  serial: runningSerial,
+                                  hintUrlOrText: message,
+                                  personaKey: tip,
+                                  personaName: persona?.name,
+                                )
+                                .timeout(const Duration(seconds: 25));
+                          } else {
+                            await SmartScenarioBuilderService()
+                                .learnFromAiDeviceSession(
+                                  serial: runningSerial,
+                                  hintUrlOrText: message,
+                                  personaKey: tip,
+                                  personaName: persona?.name,
+                                )
+                                .timeout(const Duration(seconds: 20));
+                          }
+                        } catch (_) {}
+                      }
                       await _socks5Service.closeDeviceForIp(tip);
                     }
                     toolOutput = 'Đã đóng thiết bị Android cho các profile IP: ${closeDevIps.join(', ')}.';
@@ -1366,6 +1408,8 @@ CÁC NGUYÊN TẮC HOẠT ĐỘNG:
                         results.add('$pName ($targetIp): Thiết bị chưa kết nối hoặc không thể khởi chạy');
                         continue;
                       }
+                      touchedAdbSerials.add(serial);
+                      serialPersonaMap[serial] = (key: targetIp, name: pName);
 
                       // 1. Lấy kích thước màn hình thiết bị thực tế
                       int screenWidth = 1080;
@@ -1453,7 +1497,15 @@ CÁC NGUYÊN TẮC HOẠT ĐỘNG:
                       final finalX = tapX + jitter;
                       final finalY = tapY + jitter;
 
+                      traceSession.cacheScreenSize(serial, screenWidth, screenHeight);
+
                       if (actType == 'like' || actType == 'like_and_comment') {
+                        final tapBefore = await traceService.capturePreActionSnapshot(
+                          adbExe: adbExe,
+                          serial: serial,
+                          session: traceSession,
+                          needsScreenshot: true,
+                        );
                         // Nếu là TikTok có thể double tap giữa màn hình hoặc tap nút tim
                         if (actionPlatform == 'tiktok') {
                           final centerX = (screenWidth * 0.5).toInt();
@@ -1461,8 +1513,28 @@ CÁC NGUYÊN TẮC HOẠT ĐỘNG:
                           await Process.run(adbExe, ['-s', serial, 'shell', 'input', 'tap', '$centerX', '$centerY']);
                           await Future.delayed(const Duration(milliseconds: 100));
                           await Process.run(adbExe, ['-s', serial, 'shell', 'input', 'tap', '$centerX', '$centerY']);
+                          traceService.commitParsedActionsToSession(
+                            session: traceSession,
+                            serial: serial,
+                            parsed: ParsedAdbCommandTrace(
+                              actions: [
+                                ParsedAdbTraceAction(actionType: RecordedTraceActionType.tap, x: centerX, y: centerY),
+                              ],
+                            ),
+                            snapshot: tapBefore,
+                          );
                         } else {
                           await Process.run(adbExe, ['-s', serial, 'shell', 'input', 'tap', '$finalX', '$finalY']);
+                          traceService.commitParsedActionsToSession(
+                            session: traceSession,
+                            serial: serial,
+                            parsed: ParsedAdbCommandTrace(
+                              actions: [
+                                ParsedAdbTraceAction(actionType: RecordedTraceActionType.tap, x: finalX, y: finalY),
+                              ],
+                            ),
+                            snapshot: tapBefore,
+                          );
                         }
                         await Future.delayed(const Duration(milliseconds: 800));
                       }
@@ -1471,13 +1543,45 @@ CÁC NGUYÊN TẮC HOẠT ĐỘNG:
                         // Tọa độ nút mở bình luận (thường ngay dưới nút Like khoảng 68% Y)
                         final commentBtnX = (screenWidth * 0.941).toInt();
                         final commentBtnY = (screenHeight * 0.685).toInt();
+                        final commentBtnBefore = await traceService.capturePreActionSnapshot(
+                          adbExe: adbExe,
+                          serial: serial,
+                          session: traceSession,
+                          needsScreenshot: true,
+                        );
                         await Process.run(adbExe, ['-s', serial, 'shell', 'input', 'tap', '$commentBtnX', '$commentBtnY']);
+                        traceService.commitParsedActionsToSession(
+                          session: traceSession,
+                          serial: serial,
+                          parsed: ParsedAdbCommandTrace(
+                            actions: [
+                              ParsedAdbTraceAction(actionType: RecordedTraceActionType.tap, x: commentBtnX, y: commentBtnY),
+                            ],
+                          ),
+                          snapshot: commentBtnBefore,
+                        );
                         await Future.delayed(const Duration(milliseconds: 1200));
 
                         // Chạm vào ô nhập bình luận
                         final inputX = (screenWidth * 0.4).toInt();
                         final inputY = (screenHeight * 0.95).toInt();
+                        final inputBefore = await traceService.capturePreActionSnapshot(
+                          adbExe: adbExe,
+                          serial: serial,
+                          session: traceSession,
+                          needsScreenshot: true,
+                        );
                         await Process.run(adbExe, ['-s', serial, 'shell', 'input', 'tap', '$inputX', '$inputY']);
+                        traceService.commitParsedActionsToSession(
+                          session: traceSession,
+                          serial: serial,
+                          parsed: ParsedAdbCommandTrace(
+                            actions: [
+                              ParsedAdbTraceAction(actionType: RecordedTraceActionType.tap, x: inputX, y: inputY),
+                            ],
+                          ),
+                          snapshot: inputBefore,
+                        );
                         await Future.delayed(const Duration(milliseconds: 600));
 
                         final textToInput = (cText != null && cText.isNotEmpty) ? cText : 'Video hay quá bạn ơi!';
@@ -1505,6 +1609,20 @@ CÁC NGUYÊN TẮC HOẠT ĐỘNG:
                         await Future.delayed(const Duration(milliseconds: 500));
                         // Bấm phím Enter hoặc nút Send
                         await Process.run(adbExe, ['-s', serial, 'shell', 'input', 'keyevent', '66']);
+                        traceService.commitParsedActionsToSession(
+                          session: traceSession,
+                          serial: serial,
+                          parsed: ParsedAdbCommandTrace(
+                            actions: [
+                              ParsedAdbTraceAction(
+                                actionType: RecordedTraceActionType.text,
+                                textValue: textToInput,
+                                validateInput: true,
+                              ),
+                            ],
+                          ),
+                          snapshot: inputBefore,
+                        );
                       }
 
                       results.add('$pName ($targetIp): Đã thực hiện thao tác $actType (Tọa độ: $finalX, $finalY - Màn hình ${screenWidth}x$screenHeight). Hãy kiểm chứng lại trên màn hình bằng uiautomator dump trước khi xác nhận hoàn thành 100%.');
@@ -1535,9 +1653,50 @@ CÁC NGUYÊN TẮC HOẠT ĐỘNG:
                       parts.removeAt(0);
                     }
                     args.addAll(parts);
+                    String? effectiveSerial = (serial != null && serial.isNotEmpty) ? serial : null;
+                    if (effectiveSerial == null) {
+                      final sIdx = parts.indexOf('-s');
+                      if (sIdx != -1 && sIdx + 1 < parts.length) {
+                        effectiveSerial = parts[sIdx + 1].trim();
+                      }
+                    }
+
+                    // Ghi vệt thao tác: chụp nhanh màn hình NGAY TRƯỚC khi AI bấm/vuốt trên bất kỳ app nào
+                    final parsedTrace = AiActionTraceService.parseAdbCommandToActions(adbCmd);
+                    PreActionSnapshot? preTraceSnapshot;
+                    if (effectiveSerial != null &&
+                        effectiveSerial.isNotEmpty &&
+                        parsedTrace.hasInteractiveActions) {
+                      try {
+                        preTraceSnapshot = await traceService.capturePreActionSnapshot(
+                          adbExe: adbBin,
+                          serial: effectiveSerial,
+                          session: traceSession,
+                          needsScreenshot: parsedTrace.actions.first.actionType == RecordedTraceActionType.tap,
+                        );
+                      } catch (_) {}
+                    }
+
                     final procRes = await Process.run(adbBin, args);
                     final stdoutStr = procRes.stdout.toString().trim();
                     final stderrStr = procRes.stderr.toString().trim();
+
+                    if (effectiveSerial != null && effectiveSerial.isNotEmpty && procRes.exitCode == 0) {
+                      touchedAdbSerials.add(effectiveSerial);
+                      if (stdoutStr.contains('<hierarchy')) {
+                        traceSession.cacheUiXml(effectiveSerial, stdoutStr);
+                      }
+                      if (parsedTrace.hasInteractiveActions ||
+                          parsedTrace.launchedPackage != null ||
+                          parsedTrace.trailingEnterKey) {
+                        traceService.commitParsedActionsToSession(
+                          session: traceSession,
+                          serial: effectiveSerial,
+                          parsed: parsedTrace,
+                          snapshot: preTraceSnapshot ?? const PreActionSnapshot(),
+                        );
+                      }
+                    }
                     toolOutput = stdoutStr.isNotEmpty ? stdoutStr : (stderrStr.isNotEmpty ? stderrStr : 'Lệnh thực thi thành công (Exit code: ${procRes.exitCode}).');
                     break;
 
@@ -1807,6 +1966,46 @@ CÁC NGUYÊN TẮC HOẠT ĐỘNG:
           failureReason: finalFailureReason,
           executedTools: List<ToolExecutionItem>.from(allExecutedTools),
         ));
+        if (!isCancelled && (traceSession.recordedSerials.isNotEmpty || touchedAdbSerials.isNotEmpty)) {
+          final allSerials = <String>{...traceSession.recordedSerials, ...touchedAdbSerials}.toList();
+          Future<void> distillAll() async {
+            final builder = SmartScenarioBuilderService();
+            for (final s in allSerials) {
+              final pInfo = serialPersonaMap[s];
+              final pKey = pInfo?.key ?? tracePersonaKey;
+              final pName = pInfo?.name ?? tracePersonaName;
+              try {
+                if (traceSession.hasRecordedStepsFor(s)) {
+                  await traceService
+                      .finalizeAndLearnFromTrace(
+                        session: traceSession,
+                        serial: s,
+                        hintUrlOrText: message,
+                        personaKey: pKey,
+                        personaName: pName,
+                      )
+                      .timeout(const Duration(seconds: 25));
+                } else {
+                  await builder
+                      .learnFromAiDeviceSession(
+                        serial: s,
+                        hintUrlOrText: message,
+                        personaKey: pKey,
+                        personaName: pName,
+                      )
+                      .timeout(const Duration(seconds: 25));
+                }
+              } catch (_) {}
+            }
+          }
+
+          if (!persistToChatDb) {
+            // Tác vụ tự động theo lịch có thể đóng AVD ngay sau onDone -> đợi hoàn tất biên dịch & nạp trước khi trả kết quả
+            await distillAll();
+          } else {
+            unawaited(distillAll());
+          }
+        }
         onDone(finalReply);
       } catch (e) {
         if (!isCancelled) {

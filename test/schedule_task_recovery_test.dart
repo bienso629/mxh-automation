@@ -49,7 +49,7 @@ void main() {
         maxRetries: 2,
       );
       expect(ok, isTrue);
-      final task = provider.tasks.last;
+      final task = provider.tasks.first;
 
       final calledKeys = <String>[];
       int attemptForSecond = 0;
@@ -117,7 +117,7 @@ void main() {
           scheduledTime: DateTime.now().subtract(const Duration(minutes: 1)),
           maxRetries: 1,
         );
-        final task = provider.tasks.last;
+        final task = provider.tasks.first;
 
         // Lượt 1 -> retrying (1/1)
         final r1 = await provider.executeTaskNow(task);
@@ -234,7 +234,7 @@ void main() {
         personaIps: const ['127.0.0.1'],
         scheduledTime: dueTime,
       );
-      final task1 = provider.tasks.last;
+      final task1 = provider.tasks.first;
 
       await provider.createTask(
         title: 'Thả tim',
@@ -244,7 +244,7 @@ void main() {
         personaIps: const ['127.0.0.1'],
         scheduledTime: dueTime,
       );
-      final task2 = provider.tasks.last;
+      final task2 = provider.tasks.first;
 
       final events = <String>[];
       int activeOnProfile = 0;
@@ -363,7 +363,7 @@ void main() {
         personaIps: const ['10.0.0.1'],
         scheduledTime: now,
       );
-      final taskA = provider.tasks.last;
+      final taskA = provider.tasks.first;
 
       await provider.createTask(
         title: 'Task NV B (chung máy ngoại vi)',
@@ -374,7 +374,7 @@ void main() {
         personaIps: const ['10.0.0.2'],
         scheduledTime: now,
       );
-      final taskB = provider.tasks.last;
+      final taskB = provider.tasks.first;
 
       await provider.createTask(
         title: 'Task NV C (máy riêng)',
@@ -384,7 +384,7 @@ void main() {
         personaIps: const ['10.0.0.3'],
         scheduledTime: now,
       );
-      final taskC = provider.tasks.last;
+      final taskC = provider.tasks.first;
 
       int activeSharedExt = 0;
       int maxActiveSharedExt = 0;
@@ -458,7 +458,7 @@ void main() {
         personaIps: const ['127.0.0.9'],
         scheduledTime: t,
       );
-      final t1 = provider.tasks.last;
+      final t1 = provider.tasks.first;
 
       await provider.createTask(
         title: 'Task 2 sẽ bị hủy khi xếp hàng',
@@ -468,7 +468,7 @@ void main() {
         personaIps: const ['127.0.0.9'],
         scheduledTime: t,
       );
-      final t2 = provider.tasks.last;
+      final t2 = provider.tasks.first;
 
       await provider.createTask(
         title: 'Task 3 đứng sau',
@@ -478,7 +478,7 @@ void main() {
         personaIps: const ['127.0.0.9'],
         scheduledTime: t,
       );
-      final t3 = provider.tasks.last;
+      final t3 = provider.tasks.first;
 
       final ranTitles = <String>[];
       final t1Running = Completer<void>();
@@ -557,7 +557,7 @@ void main() {
         scheduledTime: DateTime.now().subtract(const Duration(minutes: 1)),
         maxRetries: 2,
       );
-      final task = provider.tasks.last;
+      final task = provider.tasks.first;
 
       String? capturedPrompt;
       String? capturedScope;

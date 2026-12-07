@@ -35,16 +35,28 @@ jobs:
         run: |
           flutter pub get
 
-      - name: Build Flutter Linux Application (Obfuscated Release)
+      - name: Build & Package Debian Installer (.deb + .tar.gz + version.json)
         run: |
           rm -rf build/symbols/linux
-          flutter build linux --release --obfuscate --split-debug-info=build/symbols/linux
-
-      - name: Package Debian Installer (.deb)
-        run: |
           chmod +x scripts/build_linux.sh
-          ./scripts/build_linux.sh
+          FORCE_REBUILD=1 ./scripts/build_linux.sh
           ls -lh dist-flutter/
+
+      - name: Upload Linux Release to Google Drive (if configured)
+        env:
+          GDRIVE_FOLDER_ID: ${{ secrets.GDRIVE_FOLDER_ID || '1-q0TufuSBqKLPPz8vj8kfHrXSjB8_Sng' }}
+          GDRIVE_CLIENT_ID: ${{ secrets.GDRIVE_CLIENT_ID }}
+          GDRIVE_CLIENT_SECRET: ${{ secrets.GDRIVE_CLIENT_SECRET }}
+          GDRIVE_REFRESH_TOKEN: ${{ secrets.GDRIVE_REFRESH_TOKEN }}
+          GDRIVE_SERVICE_ACCOUNT_JSON: ${{ secrets.GDRIVE_SERVICE_ACCOUNT_JSON || secrets.GOOGLE_DRIVE_SERVICE_ACCOUNT_JSON }}
+        run: |
+          if [ -z "${GDRIVE_REFRESH_TOKEN:-}" ] && [ -z "${GDRIVE_SERVICE_ACCOUNT_JSON:-}" ]; then
+            echo "::warning::Chưa cấu hình Google Drive Secrets (GDRIVE_CLIENT_ID + GDRIVE_CLIENT_SECRET + GDRIVE_REFRESH_TOKEN hoặc GDRIVE_SERVICE_ACCOUNT_JSON). Bỏ qua bước đẩy lên Drive."
+            exit 0
+          fi
+          python3 -m pip install --quiet google-api-python-client google-auth || \
+            python3 -m pip install --break-system-packages --quiet google-api-python-client google-auth
+          python3 scripts/upload_to_drive.py
 
       - name: Upload Artifacts
         uses: actions/upload-artifact@v4
@@ -52,5 +64,7 @@ jobs:
           name: MXH-Tu-Dong-Ubuntu-Installer
           path: |
             dist-flutter/*.deb
+            dist-flutter/*.tar.gz
+            dist-flutter/version.json
             dist-flutter/install.sh
           retention-days: 14

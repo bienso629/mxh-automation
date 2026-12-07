@@ -8,6 +8,7 @@ import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 import '../../models/attachment_item.dart';
 import '../../models/chat_message.dart';
 import '../../models/chat_session.dart';
+import '../../models/clicker_knowledge_model.dart';
 import '../../models/persona_profile_model.dart';
 import '../../models/schedule_task_model.dart';
 import 'encryption_service.dart';
@@ -205,7 +206,19 @@ class DatabaseService {
         task_type TEXT NOT NULL,
         execution_mode TEXT DEFAULT 'device',
         target_url TEXT NOT NULL,
+        target_type TEXT DEFAULT 'post',
+        actions TEXT DEFAULT '',
+        max_items INTEGER DEFAULT 1,
+        selection_strategy TEXT DEFAULT 'latest',
+        recurrence_rule TEXT DEFAULT 'once',
+        comment_style TEXT DEFAULT 'ai_contextual',
         comment_content TEXT,
+        clicker_scenario_name TEXT,
+        clicker_scenario_type TEXT DEFAULT 'auto',
+        clicker_backup_path TEXT,
+        clicker_duration_seconds INTEGER DEFAULT 120,
+        clicker_broadcast_action TEXT,
+        clicker_hide_menu INTEGER DEFAULT 0,
         persona_ips TEXT NOT NULL,
         completed_ips TEXT DEFAULT '',
         failed_ips TEXT DEFAULT '',
@@ -224,6 +237,42 @@ class DatabaseService {
     // Migration: Thêm cột nếu bảng cũ chưa có
     try {
       await _db!.execute("ALTER TABLE schedule_tasks ADD COLUMN execution_mode TEXT DEFAULT 'device'");
+    } catch (_) {}
+    try {
+      await _db!.execute("ALTER TABLE schedule_tasks ADD COLUMN target_type TEXT DEFAULT 'post'");
+    } catch (_) {}
+    try {
+      await _db!.execute("ALTER TABLE schedule_tasks ADD COLUMN actions TEXT DEFAULT ''");
+    } catch (_) {}
+    try {
+      await _db!.execute('ALTER TABLE schedule_tasks ADD COLUMN max_items INTEGER DEFAULT 1');
+    } catch (_) {}
+    try {
+      await _db!.execute("ALTER TABLE schedule_tasks ADD COLUMN selection_strategy TEXT DEFAULT 'latest'");
+    } catch (_) {}
+    try {
+      await _db!.execute("ALTER TABLE schedule_tasks ADD COLUMN recurrence_rule TEXT DEFAULT 'once'");
+    } catch (_) {}
+    try {
+      await _db!.execute("ALTER TABLE schedule_tasks ADD COLUMN comment_style TEXT DEFAULT 'ai_contextual'");
+    } catch (_) {}
+    try {
+      await _db!.execute('ALTER TABLE schedule_tasks ADD COLUMN clicker_scenario_name TEXT');
+    } catch (_) {}
+    try {
+      await _db!.execute("ALTER TABLE schedule_tasks ADD COLUMN clicker_scenario_type TEXT DEFAULT 'auto'");
+    } catch (_) {}
+    try {
+      await _db!.execute('ALTER TABLE schedule_tasks ADD COLUMN clicker_backup_path TEXT');
+    } catch (_) {}
+    try {
+      await _db!.execute('ALTER TABLE schedule_tasks ADD COLUMN clicker_duration_seconds INTEGER DEFAULT 120');
+    } catch (_) {}
+    try {
+      await _db!.execute('ALTER TABLE schedule_tasks ADD COLUMN clicker_broadcast_action TEXT');
+    } catch (_) {}
+    try {
+      await _db!.execute('ALTER TABLE schedule_tasks ADD COLUMN clicker_hide_menu INTEGER DEFAULT 0');
     } catch (_) {}
     try {
       await _db!.execute("ALTER TABLE schedule_tasks ADD COLUMN completed_ips TEXT DEFAULT ''");
@@ -258,6 +307,61 @@ class DatabaseService {
     try {
       await _db!.execute("ALTER TABLE persona_profiles ADD COLUMN device_type TEXT DEFAULT 'mobile'");
     } catch (_) {}
+    try {
+      await _db!.execute('ALTER TABLE persona_profiles ADD COLUMN auto_run_smart_clicker INTEGER DEFAULT 1');
+    } catch (_) {}
+    try {
+      await _db!.execute('ALTER TABLE persona_profiles ADD COLUMN clicker_scenario_name TEXT');
+    } catch (_) {}
+    try {
+      await _db!.execute('ALTER TABLE persona_profiles ADD COLUMN clicker_backup_path TEXT');
+    } catch (_) {}
+    try {
+      await _db!.execute('ALTER TABLE persona_profiles ADD COLUMN clicker_target_app_or_url TEXT');
+    } catch (_) {}
+    try {
+      await _db!.execute('ALTER TABLE persona_profiles ADD COLUMN clicker_hide_menu INTEGER DEFAULT 0');
+    } catch (_) {}
+
+    // Bảng lưu kho tri thức & kịch bản Smart-AutoClicker đã tự học theo từng phần mềm/độ phân giải
+    await _db!.execute('''
+      CREATE TABLE IF NOT EXISTS clicker_learned_knowledge (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        platform TEXT NOT NULL,
+        package_name TEXT NOT NULL,
+        screen_resolution TEXT NOT NULL,
+        ui_language TEXT DEFAULT 'unknown',
+        scenario_name TEXT NOT NULL,
+        scenario_zip_path TEXT NOT NULL,
+        learned_elements_json TEXT DEFAULT '[]',
+        device_serial TEXT,
+        persona_key TEXT,
+        usage_count INTEGER DEFAULT 0,
+        success_count INTEGER DEFAULT 0,
+        last_used_at TEXT,
+        created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+        updated_at TEXT DEFAULT CURRENT_TIMESTAMP
+      )
+    ''');
+
+    // Bảng lưu nhật ký mọi hoạt động đã học và đã làm của Smart-AutoClicker trên các phần mềm
+    await _db!.execute('''
+      CREATE TABLE IF NOT EXISTS clicker_activity_logs (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        persona_key TEXT,
+        persona_name TEXT,
+        device_serial TEXT NOT NULL,
+        platform TEXT NOT NULL,
+        package_name TEXT NOT NULL,
+        scenario_name TEXT NOT NULL,
+        action_type TEXT NOT NULL,
+        status TEXT NOT NULL,
+        duration_seconds INTEGER DEFAULT 0,
+        summary TEXT NOT NULL,
+        metadata_json TEXT,
+        created_at TEXT DEFAULT CURRENT_TIMESTAMP
+      )
+    ''');
     try {
       await _db!.execute('ALTER TABLE persona_profiles ADD COLUMN agent_info TEXT');
     } catch (_) {}
@@ -800,6 +904,17 @@ class DatabaseService {
             browserProfileName: (r['browser_profile_name'] != null && r['browser_profile_name'].toString().trim().isNotEmpty)
                 ? r['browser_profile_name'].toString().trim()
                 : null,
+            autoRunSmartClicker: r['auto_run_smart_clicker'] == null ? true : r['auto_run_smart_clicker'] == 1,
+            clickerScenarioName: (r['clicker_scenario_name'] != null && r['clicker_scenario_name'].toString().trim().isNotEmpty)
+                ? r['clicker_scenario_name'].toString().trim()
+                : null,
+            clickerBackupPath: (r['clicker_backup_path'] != null && r['clicker_backup_path'].toString().trim().isNotEmpty)
+                ? r['clicker_backup_path'].toString().trim()
+                : null,
+            clickerTargetAppOrUrl: (r['clicker_target_app_or_url'] != null && r['clicker_target_app_or_url'].toString().trim().isNotEmpty)
+                ? r['clicker_target_app_or_url'].toString().trim()
+                : null,
+            clickerHideMenu: r['clicker_hide_menu'] == 1,
           );
         }
       }
@@ -851,6 +966,17 @@ class DatabaseService {
         'browser_profile_name': (profile.browserProfileName != null && profile.browserProfileName!.trim().isNotEmpty)
             ? profile.browserProfileName!.trim()
             : null,
+        'auto_run_smart_clicker': profile.autoRunSmartClicker ? 1 : 0,
+        'clicker_scenario_name': (profile.clickerScenarioName != null && profile.clickerScenarioName!.trim().isNotEmpty)
+            ? profile.clickerScenarioName!.trim()
+            : null,
+        'clicker_backup_path': (profile.clickerBackupPath != null && profile.clickerBackupPath!.trim().isNotEmpty)
+            ? profile.clickerBackupPath!.trim()
+            : null,
+        'clicker_target_app_or_url': (profile.clickerTargetAppOrUrl != null && profile.clickerTargetAppOrUrl!.trim().isNotEmpty)
+            ? profile.clickerTargetAppOrUrl!.trim()
+            : null,
+        'clicker_hide_menu': profile.clickerHideMenu ? 1 : 0,
         'updated_at': DateTime.now().toIso8601String(),
       };
       await db.insert(
@@ -910,6 +1036,17 @@ class DatabaseService {
             'browser_profile_name': (p.browserProfileName != null && p.browserProfileName!.trim().isNotEmpty)
                 ? p.browserProfileName!.trim()
                 : null,
+            'auto_run_smart_clicker': p.autoRunSmartClicker ? 1 : 0,
+            'clicker_scenario_name': (p.clickerScenarioName != null && p.clickerScenarioName!.trim().isNotEmpty)
+                ? p.clickerScenarioName!.trim()
+                : null,
+            'clicker_backup_path': (p.clickerBackupPath != null && p.clickerBackupPath!.trim().isNotEmpty)
+                ? p.clickerBackupPath!.trim()
+                : null,
+            'clicker_target_app_or_url': (p.clickerTargetAppOrUrl != null && p.clickerTargetAppOrUrl!.trim().isNotEmpty)
+                ? p.clickerTargetAppOrUrl!.trim()
+                : null,
+            'clicker_hide_menu': p.clickerHideMenu ? 1 : 0,
             'updated_at': DateTime.now().toIso8601String(),
           },
           conflictAlgorithm: ConflictAlgorithm.replace,
@@ -968,7 +1105,7 @@ class DatabaseService {
       final db = await _getDb();
       final maps = await db.query(
         'schedule_tasks',
-        orderBy: 'scheduled_time ASC',
+        orderBy: 'scheduled_time DESC, created_at DESC, id DESC',
       );
       return maps.map((m) => ScheduleTaskModel.fromMap(m)).toList();
     } catch (_) {
@@ -988,6 +1125,12 @@ class DatabaseService {
           execution_mode TEXT DEFAULT 'device',
           target_url TEXT NOT NULL,
           comment_content TEXT,
+          clicker_scenario_name TEXT,
+          clicker_scenario_type TEXT DEFAULT 'auto',
+          clicker_backup_path TEXT,
+          clicker_duration_seconds INTEGER DEFAULT 120,
+          clicker_broadcast_action TEXT,
+          clicker_hide_menu INTEGER DEFAULT 0,
           persona_ips TEXT NOT NULL,
           completed_ips TEXT DEFAULT '',
           failed_ips TEXT DEFAULT '',
@@ -1039,6 +1182,196 @@ class DatabaseService {
     } catch (_) {
       return false;
     }
+  }
+
+  // ==================== SMART-AUTOCLICKER KNOWLEDGE & ACTIVITY LOGS ====================
+
+  Future<int> upsertClickerKnowledge(ClickerLearnedKnowledge item) async {
+    try {
+      final db = await _getDb();
+      final existing = await db.query(
+        'clicker_learned_knowledge',
+        where: 'platform = ? AND screen_resolution = ? AND scenario_name = ?',
+        whereArgs: [item.platform, item.screenResolution, item.scenarioName],
+        limit: 1,
+      );
+      if (existing.isNotEmpty) {
+        final existingId = (existing.first['id'] as num).toInt();
+        final existingUsage = (existing.first['usage_count'] as num?)?.toInt() ?? 0;
+        final existingSuccess = (existing.first['success_count'] as num?)?.toInt() ?? 0;
+        final map = item
+            .copyWith(
+              id: existingId,
+              usageCount: item.usageCount > existingUsage ? item.usageCount : existingUsage,
+              successCount: item.successCount > existingSuccess ? item.successCount : existingSuccess,
+              updatedAt: DateTime.now(),
+            )
+            .toMap();
+        await db.update(
+          'clicker_learned_knowledge',
+          map,
+          where: 'id = ?',
+          whereArgs: [existingId],
+        );
+        return existingId;
+      }
+      return await db.insert('clicker_learned_knowledge', item.toMap());
+    } catch (e) {
+      debugPrint('Lỗi upsertClickerKnowledge: $e');
+      return -1;
+    }
+  }
+
+  Future<List<ClickerLearnedKnowledge>> getClickerKnowledgeList({
+    String? platform,
+    String? screenResolution,
+  }) async {
+    try {
+      final db = await _getDb();
+      final whereParts = <String>[];
+      final whereArgs = <Object?>[];
+      if (platform != null && platform.trim().isNotEmpty) {
+        whereParts.add('LOWER(platform) = ?');
+        whereArgs.add(platform.trim().toLowerCase());
+      }
+      if (screenResolution != null && screenResolution.trim().isNotEmpty) {
+        whereParts.add('screen_resolution = ?');
+        whereArgs.add(screenResolution.trim());
+      }
+      final rows = await db.query(
+        'clicker_learned_knowledge',
+        where: whereParts.isEmpty ? null : whereParts.join(' AND '),
+        whereArgs: whereArgs.isEmpty ? null : whereArgs,
+        orderBy: 'updated_at DESC',
+      );
+      return rows.map((r) => ClickerLearnedKnowledge.fromMap(r)).toList();
+    } catch (_) {
+      return [];
+    }
+  }
+
+  Future<ClickerLearnedKnowledge?> findBestClickerKnowledge({
+    String? platform,
+    String? packageName,
+    String? screenResolution,
+    String? scenarioName,
+  }) async {
+    final all = await getClickerKnowledgeList();
+    if (all.isEmpty) return null;
+
+    final cleanScenario = scenarioName?.trim().toLowerCase() ?? '';
+    final cleanPlatform = platform?.trim().toLowerCase() ?? '';
+    final cleanPkg = packageName?.trim().toLowerCase() ?? '';
+    final cleanRes = screenResolution?.trim() ?? '';
+
+    int score(ClickerLearnedKnowledge k) {
+      int s = 0;
+      if (cleanScenario.isNotEmpty && k.scenarioName.toLowerCase() == cleanScenario) s += 100;
+      if (cleanPkg.isNotEmpty && k.packageName.toLowerCase() == cleanPkg) s += 40;
+      if (cleanPlatform.isNotEmpty && k.platform.toLowerCase() == cleanPlatform) s += 30;
+      if (cleanRes.isNotEmpty && k.screenResolution == cleanRes) s += 20;
+      return s;
+    }
+
+    final ranked = all.where((k) {
+      if (cleanScenario.isNotEmpty && k.scenarioName.toLowerCase() == cleanScenario) return true;
+      if (cleanPkg.isNotEmpty && k.packageName.toLowerCase() == cleanPkg) return true;
+      if (cleanPlatform.isNotEmpty && k.platform.toLowerCase() == cleanPlatform) return true;
+      return false;
+    }).toList();
+    if (ranked.isEmpty) return null;
+
+    ranked.sort((a, b) {
+      final diff = score(b).compareTo(score(a));
+      if (diff != 0) return diff;
+      return b.updatedAt.compareTo(a.updatedAt);
+    });
+    return ranked.first;
+  }
+
+  Future<void> recordClickerKnowledgeUsage({
+    String? scenarioName,
+    String? platform,
+    String? screenResolution,
+    required bool success,
+  }) async {
+    try {
+      final match = await findBestClickerKnowledge(
+        scenarioName: scenarioName,
+        platform: platform,
+        screenResolution: screenResolution,
+      );
+      if (match == null || match.id == null) return;
+      final db = await _getDb();
+      await db.update(
+        'clicker_learned_knowledge',
+        {
+          'usage_count': match.usageCount + 1,
+          'success_count': match.successCount + (success ? 1 : 0),
+          'last_used_at': DateTime.now().toIso8601String(),
+          'updated_at': DateTime.now().toIso8601String(),
+        },
+        where: 'id = ?',
+        whereArgs: [match.id],
+      );
+    } catch (_) {}
+  }
+
+  Future<bool> deleteClickerKnowledge(int id) async {
+    try {
+      final db = await _getDb();
+      final count = await db.delete('clicker_learned_knowledge', where: 'id = ?', whereArgs: [id]);
+      return count > 0;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  Future<int> insertClickerActivityLog(ClickerActivityLog log) async {
+    try {
+      final db = await _getDb();
+      return await db.insert('clicker_activity_logs', log.toMap());
+    } catch (e) {
+      debugPrint('Lỗi insertClickerActivityLog: $e');
+      return -1;
+    }
+  }
+
+  Future<List<ClickerActivityLog>> getClickerActivityLogs({
+    int limit = 80,
+    String? platform,
+    String? personaKey,
+  }) async {
+    try {
+      final db = await _getDb();
+      final whereParts = <String>[];
+      final whereArgs = <Object?>[];
+      if (platform != null && platform.trim().isNotEmpty && platform != 'all') {
+        whereParts.add('LOWER(platform) = ?');
+        whereArgs.add(platform.trim().toLowerCase());
+      }
+      if (personaKey != null && personaKey.trim().isNotEmpty) {
+        whereParts.add('persona_key = ?');
+        whereArgs.add(personaKey.trim());
+      }
+      final rows = await db.query(
+        'clicker_activity_logs',
+        where: whereParts.isEmpty ? null : whereParts.join(' AND '),
+        whereArgs: whereArgs.isEmpty ? null : whereArgs,
+        orderBy: 'created_at DESC, id DESC',
+        limit: limit,
+      );
+      return rows.map((r) => ClickerActivityLog.fromMap(r)).toList();
+    } catch (_) {
+      return [];
+    }
+  }
+
+  Future<void> clearClickerActivityLogs() async {
+    try {
+      final db = await _getDb();
+      await db.delete('clicker_activity_logs');
+    } catch (_) {}
   }
 }
 

@@ -2,10 +2,16 @@ import 'dart:io';
 import 'package:flutter/material.dart';
 import 'package:intl/intl.dart';
 import 'package:provider/provider.dart';
+import '../../core/services/database_service.dart';
 import '../../core/services/persona_service.dart';
+import '../../core/services/smart_autoclicker_service.dart';
+import '../../core/services/smart_scenario_builder_service.dart';
+import '../../core/services/socks5_proxy_service.dart';
 import '../../core/theme/app_theme.dart';
 import '../../core/widgets/app_toast.dart';
+import '../../core/widgets/smart_autoclicker_device_dialog.dart';
 import '../../core/widgets/tadu_dialog.dart';
+import '../../models/clicker_knowledge_model.dart';
 import '../../models/persona_profile_model.dart';
 import '../../models/schedule_task_model.dart';
 import '../../providers/schedule_provider.dart';
@@ -115,9 +121,84 @@ class _CalendarScreenState extends State<CalendarScreen> {
     final titleCtrl = TextEditingController(text: editingTask?.title ?? '');
     final urlCtrl = TextEditingController(text: editingTask?.targetUrl ?? '');
     final commentCtrl = TextEditingController(text: editingTask?.commentContent ?? '');
-    String taskType = editingTask?.taskType ?? 'like';
+    final clickerScenarioCtrl = TextEditingController(text: editingTask?.clickerScenarioName ?? '');
+    final clickerDurationCtrl = TextEditingController(
+      text: '${editingTask?.clickerDurationSeconds ?? 120}',
+    );
+    final clickerBroadcastCtrl = TextEditingController(text: editingTask?.clickerBroadcastAction ?? '');
+    String clickerScenarioType = editingTask?.clickerScenarioType ?? 'auto';
+    bool clickerHideMenu = editingTask?.clickerHideMenu ?? true;
+
+    // Quy chuẩn hóa loại tác vụ mềm dẻo:
+    // Các tác vụ cũ 'like' / 'comment' khi sửa sẽ mở mượt trong chế độ linh hoạt với tổ hợp hành động tương ứng.
+    String taskType;
+    if (editingTask == null) {
+      taskType = 'channel_engage';
+    } else if (editingTask.taskType == 'like' || editingTask.taskType == 'comment') {
+      taskType = 'channel_engage';
+    } else {
+      taskType = editingTask.taskType;
+    }
+
+    String targetType = editingTask != null ? editingTask.targetType : 'channel';
+    final selectedActions = <String>{
+      if (editingTask != null)
+        ...editingTask.effectiveActions.where((a) => const {'watch', 'like', 'comment', 'subscribe', 'share'}.contains(a))
+      else ...const ['watch', 'like', 'comment'],
+    };
+    if (selectedActions.isEmpty) {
+      selectedActions.addAll(const ['like', 'comment']);
+    }
+    int maxItems = editingTask?.maxItems ?? (targetType == 'post' ? 1 : 3);
+    String selectionStrategy = editingTask?.selectionStrategy ?? 'latest';
+    String recurrenceRule = editingTask?.recurrenceRule ?? 'once';
+    String commentStyle = editingTask?.commentStyle ?? 'ai_contextual';
+
+    // Tổ hợp hành động dành riêng cho chế độ Người dẫn đường
+    final smartClickerActions = <String>{
+      if (editingTask != null && editingTask.taskType == 'smart_clicker' && editingTask.actions.isNotEmpty)
+        ...editingTask.actions.where(
+          (a) => const {'scroll', 'watch_video', 'view_photo', 'like', 'comment', 'subscribe', 'dismiss_popup'}.contains(a),
+        )
+      else ...const ['scroll', 'like', 'dismiss_popup'],
+    };
+    if (smartClickerActions.isEmpty) {
+      smartClickerActions.addAll(const ['scroll', 'like', 'dismiss_popup']);
+    }
+    String smartClickerPlatformId = SocialPlatformSpec.resolve(
+      platformOrHint: '${editingTask?.clickerScenarioName ?? ''} ${editingTask?.targetUrl ?? ''}',
+    ).id;
+    if (!SocialPlatformSpec.presets.any((p) => p.id == smartClickerPlatformId)) {
+      smartClickerPlatformId = 'facebook';
+    }
+    bool showClickerAdvanced = (editingTask?.clickerBroadcastAction?.trim().isNotEmpty ?? false);
+    bool isGeneratingSampleComments = false;
+    List<ClickerLearnedKnowledge> learnedClickers = const [];
+    bool loadedLearnedClickers = false;
+
+    Iterable<String> effectiveNativeClickerActions() {
+      if (smartClickerActions.contains('comment') && commentStyle == 'ai_contextual') {
+        final rest = smartClickerActions.where((a) => a != 'comment').toList();
+        return rest.isEmpty ? const ['scroll', 'dismiss_popup'] : rest;
+      }
+      return smartClickerActions;
+    }
+
+    if (taskType == 'smart_clicker' && smartClickerActions.contains('comment')) {
+      final defaultStaticText = SmartScenarioBuilderService.defaultSampleCommentsForPlatform(
+        smartClickerPlatformId,
+      ).join('\n');
+      if (commentStyle == 'fixed' && commentCtrl.text.trim().isEmpty) {
+        commentCtrl.text = defaultStaticText;
+      } else if (commentStyle == 'ai_contextual' && commentCtrl.text.trim() == defaultStaticText) {
+        commentCtrl.clear();
+      }
+    }
+
     final rawExecutionMode = editingTask?.executionMode.trim() ?? '';
-    String executionMode = rawExecutionMode.isNotEmpty ? rawExecutionMode : 'device'; // 'device' | 'browser'
+    String executionMode = taskType == 'smart_clicker'
+        ? 'device'
+        : (rawExecutionMode.isNotEmpty ? rawExecutionMode : 'device'); // 'device' | 'browser'
     TimeOfDay selectedTime = editingTask != null
         ? TimeOfDay(hour: editingTask.scheduledTime.hour, minute: editingTask.scheduledTime.minute)
         : (initialDate != null && (initialDate.hour != 0 || initialDate.minute != 0)
@@ -135,6 +216,14 @@ class _CalendarScreenState extends State<CalendarScreen> {
       context: context,
       builder: (ctx) => StatefulBuilder(
         builder: (dialogCtx, setDialogState) {
+          if (!loadedLearnedClickers) {
+            loadedLearnedClickers = true;
+            DatabaseService().getClickerKnowledgeList().then((list) {
+              if (dialogCtx.mounted) {
+                setDialogState(() => learnedClickers = list);
+              }
+            }).catchError((_) {});
+          }
           final allPersonasRaw = _personasMap.values.toList();
           final allPersonas = searchPersonaQuery.trim().isEmpty
               ? allPersonasRaw
@@ -157,15 +246,95 @@ class _CalendarScreenState extends State<CalendarScreen> {
               mainAxisSize: MainAxisSize.min,
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  // Tiêu đề
-                  const Text('Tiêu đề kế hoạch:', style: TextStyle(fontSize: 12, fontWeight: FontWeight.bold, color: AppColors.textWhite)),
+                  // Chọn nhanh mẫu kế hoạch phổ biến (1 bấm)
+                  if (!isEdit) ...[
+                    const Text(
+                      'Mẫu kế hoạch nhanh (tùy biến tiếp bên dưới):',
+                      style: TextStyle(fontSize: 11.5, fontWeight: FontWeight.w600, color: AppColors.textMuted),
+                    ),
+                    const SizedBox(height: 6),
+                    Wrap(
+                      spacing: 6,
+                      runSpacing: 6,
+                      children: [
+                        _buildQuickPresetChip(
+                          label: 'Kênh YouTube (Xem + Like + Comment)',
+                          icon: Icons.play_circle_outline_rounded,
+                          onTap: () => setDialogState(() {
+                            taskType = 'channel_engage';
+                            targetType = 'channel';
+                            selectedActions
+                              ..clear()
+                              ..addAll(['watch', 'like', 'comment']);
+                            maxItems = 3;
+                            selectionStrategy = 'latest';
+                            commentStyle = 'ai_contextual';
+                            if (urlCtrl.text.trim().isEmpty) {
+                              urlCtrl.text = 'https://www.youtube.com/@';
+                            }
+                          }),
+                        ),
+                        _buildQuickPresetChip(
+                          label: 'Tài khoản / Page Facebook',
+                          icon: Icons.public_rounded,
+                          onTap: () => setDialogState(() {
+                            taskType = 'channel_engage';
+                            targetType = 'channel';
+                            selectedActions
+                              ..clear()
+                              ..addAll(['like', 'comment']);
+                            maxItems = 3;
+                            selectionStrategy = 'uninteracted';
+                            commentStyle = 'ai_contextual';
+                            if (urlCtrl.text.trim().isEmpty) {
+                              urlCtrl.text = 'https://www.facebook.com/';
+                            }
+                          }),
+                        ),
+                        _buildQuickPresetChip(
+                          label: 'Kênh TikTok (Tim + Comment + Follow)',
+                          icon: Icons.music_note_rounded,
+                          onTap: () => setDialogState(() {
+                            taskType = 'channel_engage';
+                            targetType = 'channel';
+                            selectedActions
+                              ..clear()
+                              ..addAll(['watch', 'like', 'comment', 'subscribe']);
+                            maxItems = 3;
+                            selectionStrategy = 'random';
+                            commentStyle = 'ai_contextual';
+                            if (urlCtrl.text.trim().isEmpty) {
+                              urlCtrl.text = 'https://www.tiktok.com/@';
+                            }
+                          }),
+                        ),
+                        _buildQuickPresetChip(
+                          label: 'Người dẫn đường (0 token)',
+                          icon: Icons.touch_app_rounded,
+                          customIcon: buildNguoiDanDuongIcon(size: 15, borderRadius: 3.5),
+                          onTap: () => setDialogState(() {
+                            taskType = 'smart_clicker';
+                            executionMode = 'device';
+                          }),
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 12),
+                  ],
+
+                  // Tiêu đề (tự sinh nếu để trống)
+                  const Text('Tiêu đề kế hoạch (để trống sẽ tự đặt theo mục tiêu):', style: TextStyle(fontSize: 12, fontWeight: FontWeight.bold, color: AppColors.textWhite)),
                   const SizedBox(height: 6),
-                  TextField(
-                    controller: titleCtrl,
-                    style: const TextStyle(fontSize: 13),
-                    decoration: const InputDecoration(
-                      hintText: 'Ví dụ: Tương tác clip review sản phẩm mới',
-                      isDense: true,
+                  SizedBox(
+                    height: 36,
+                    child: TextField(
+                      controller: titleCtrl,
+                      style: const TextStyle(fontSize: 12.5, color: AppColors.textWhite),
+                      decoration: const InputDecoration(
+                        contentPadding: EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+                        hintText: 'Ví dụ: Nuôi tương tác kênh YouTube mới ra video',
+                        hintStyle: TextStyle(fontSize: 12, color: AppColors.textDim),
+                      ),
                     ),
                   ),
                   const SizedBox(height: 14),
@@ -200,52 +369,911 @@ class _CalendarScreenState extends State<CalendarScreen> {
                   ),
                   const SizedBox(height: 14),
 
-                  // Loại tác vụ
-                  const Text('Loại hành động tự động:', style: TextStyle(fontSize: 12, fontWeight: FontWeight.bold, color: AppColors.textWhite)),
+                  // Loại kế hoạch
+                  const Text('Chế độ kế hoạch tự động:', style: TextStyle(fontSize: 12, fontWeight: FontWeight.bold, color: AppColors.textWhite)),
                   const SizedBox(height: 6),
                   Wrap(
                     spacing: 8,
+                    runSpacing: 6,
                     children: [
-                      _buildTypeRadio('like', 'Bấm Like / Tim', Icons.favorite_rounded, taskType, (v) => setDialogState(() => taskType = v)),
-                      _buildTypeRadio('comment', 'Bình luận kịch bản', Icons.mode_comment_rounded, taskType, (v) => setDialogState(() => taskType = v)),
-                      _buildTypeRadio('livestream', 'Xem Livestream', Icons.live_tv_rounded, taskType, (v) => setDialogState(() => taskType = v)),
-                      _buildTypeRadio('post', 'Đăng bài viết', Icons.post_add_rounded, taskType, (v) => setDialogState(() => taskType = v)),
+                      _buildTypeRadio(
+                        'channel_engage',
+                        'Tương tác Kênh / Bài (Linh hoạt)',
+                        Icons.hub_rounded,
+                        taskType,
+                        (v) => setDialogState(() => taskType = v),
+                      ),
+                      _buildTypeRadio(
+                        'livestream',
+                        'Xem Livestream',
+                        Icons.live_tv_rounded,
+                        taskType,
+                        (v) => setDialogState(() => taskType = v),
+                      ),
+                      _buildTypeRadio(
+                        'post',
+                        'Đăng bài viết',
+                        Icons.post_add_rounded,
+                        taskType,
+                        (v) => setDialogState(() => taskType = v),
+                      ),
+                      _buildTypeRadio(
+                        'smart_clicker',
+                        'Người dẫn đường (Lai AI)',
+                        Icons.touch_app_rounded,
+                        taskType,
+                        (v) {
+                          setDialogState(() {
+                            taskType = v;
+                            executionMode = 'device';
+                          });
+                        },
+                        customIcon: buildNguoiDanDuongIcon(size: 16, borderRadius: 3.5),
+                      ),
                     ],
                   ),
                   const SizedBox(height: 14),
 
-                  // Đường link mục tiêu
-                  const Text('Đường dẫn bài viết / video / livestream:', style: TextStyle(fontSize: 12, fontWeight: FontWeight.bold, color: AppColors.textWhite)),
+                  // Khối cấu hình mềm dẻo cho chế độ Tương tác Kênh / Tài khoản / Bài viết
+                  if (taskType == 'channel_engage') ...[
+                    Container(
+                      width: double.infinity,
+                      padding: const EdgeInsets.all(12),
+                      decoration: BoxDecoration(
+                        color: AppColors.sidebarBg,
+                        borderRadius: BorderRadius.circular(6),
+                        border: Border.all(color: AppColors.primary.withValues(alpha: 0.35)),
+                      ),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          const Text(
+                            'Phạm vi mục tiêu:',
+                            style: TextStyle(fontSize: 11.5, fontWeight: FontWeight.w600, color: AppColors.textWhite),
+                          ),
+                          const SizedBox(height: 6),
+                          Wrap(
+                            spacing: 6,
+                            runSpacing: 6,
+                            children: [
+                              _buildTypeRadio('channel', 'Kênh / Trang cá nhân', Icons.account_box_rounded, targetType, (v) {
+                                setDialogState(() {
+                                  targetType = v;
+                                  if (maxItems < 2) maxItems = 3;
+                                });
+                              }),
+                              _buildTypeRadio('post', 'Bài viết / Video cụ thể', Icons.article_rounded, targetType, (v) {
+                                setDialogState(() {
+                                  targetType = v;
+                                  maxItems = 1;
+                                });
+                              }),
+                              _buildTypeRadio('feed', 'Lướt bảng tin tự do', Icons.dynamic_feed_rounded, targetType, (v) {
+                                setDialogState(() {
+                                  targetType = v;
+                                  if (maxItems < 2) maxItems = 3;
+                                });
+                              }),
+                            ],
+                          ),
+                          const SizedBox(height: 10),
+                          const Text(
+                            'Tổ hợp hành động (chọn kết hợp nhiều thao tác cùng lúc):',
+                            style: TextStyle(fontSize: 11.5, fontWeight: FontWeight.w600, color: AppColors.textWhite),
+                          ),
+                          const SizedBox(height: 6),
+                          Wrap(
+                            spacing: 6,
+                            runSpacing: 6,
+                            children: [
+                              for (final act in const [
+                                ('watch', 'Xem tự nhiên', Icons.visibility_rounded),
+                                ('like', 'Bấm Like / Tim', Icons.favorite_rounded),
+                                ('comment', 'Bình luận', Icons.mode_comment_rounded),
+                                ('subscribe', 'Đăng ký / Follow', Icons.person_add_alt_1_rounded),
+                                ('share', 'Chia sẻ', Icons.share_rounded),
+                              ])
+                                _buildMultiActionToggleChip(
+                                  label: act.$2,
+                                  icon: act.$3,
+                                  selected: selectedActions.contains(act.$1),
+                                  onTap: () => setDialogState(() {
+                                    if (selectedActions.contains(act.$1)) {
+                                      if (selectedActions.length > 1) {
+                                        selectedActions.remove(act.$1);
+                                      }
+                                    } else {
+                                      selectedActions.add(act.$1);
+                                    }
+                                  }),
+                                ),
+                            ],
+                          ),
+                          if (targetType != 'post') ...[
+                            const SizedBox(height: 10),
+                            Row(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Expanded(
+                                  flex: 2,
+                                  child: Column(
+                                    crossAxisAlignment: CrossAxisAlignment.start,
+                                    children: [
+                                      const Text(
+                                        'Số bài / video mỗi lượt:',
+                                        style: TextStyle(fontSize: 11.5, fontWeight: FontWeight.w600, color: AppColors.textWhite),
+                                      ),
+                                      const SizedBox(height: 5),
+                                      Wrap(
+                                        spacing: 5,
+                                        runSpacing: 5,
+                                        children: [
+                                          for (final count in const [1, 2, 3, 5, 10])
+                                            InkWell(
+                                              onTap: () => setDialogState(() => maxItems = count),
+                                              borderRadius: BorderRadius.circular(4),
+                                              child: Container(
+                                                padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 5),
+                                                decoration: BoxDecoration(
+                                                  color: maxItems == count
+                                                      ? AppColors.primary.withValues(alpha: 0.16)
+                                                      : AppColors.cardBg,
+                                                  borderRadius: BorderRadius.circular(4),
+                                                  border: Border.all(
+                                                    color: maxItems == count ? AppColors.primaryLight : AppColors.borderDark,
+                                                  ),
+                                                ),
+                                                child: Text(
+                                                  '$count bài',
+                                                  style: TextStyle(
+                                                    fontSize: 11,
+                                                    fontWeight: maxItems == count ? FontWeight.bold : FontWeight.w500,
+                                                    color: maxItems == count ? AppColors.primaryLight : AppColors.textBody,
+                                                  ),
+                                                ),
+                                              ),
+                                            ),
+                                        ],
+                                      ),
+                                    ],
+                                  ),
+                                ),
+                                const SizedBox(width: 10),
+                                Expanded(
+                                  flex: 3,
+                                  child: Column(
+                                    crossAxisAlignment: CrossAxisAlignment.start,
+                                    children: [
+                                      const Text(
+                                        'Cách chọn bài trên kênh:',
+                                        style: TextStyle(fontSize: 11.5, fontWeight: FontWeight.w600, color: AppColors.textWhite),
+                                      ),
+                                      const SizedBox(height: 5),
+                                      Wrap(
+                                        spacing: 5,
+                                        runSpacing: 5,
+                                        children: [
+                                          _buildTypeRadio('latest', 'Mới nhất', Icons.new_releases_outlined, selectionStrategy, (v) => setDialogState(() => selectionStrategy = v)),
+                                          _buildTypeRadio('random', 'Ngẫu nhiên', Icons.shuffle_rounded, selectionStrategy, (v) => setDialogState(() => selectionStrategy = v)),
+                                          _buildTypeRadio('uninteracted', 'Chưa thích', Icons.filter_alt_outlined, selectionStrategy, (v) => setDialogState(() => selectionStrategy = v)),
+                                        ],
+                                      ),
+                                    ],
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ],
+                        ],
+                      ),
+                    ),
+                    const SizedBox(height: 14),
+                  ],
+
+                  // Cấu hình kịch bản Smart-AutoClicker khi chọn smart_clicker
+                  if (taskType == 'smart_clicker') ...[
+                    Container(
+                      width: double.infinity,
+                      padding: const EdgeInsets.all(12),
+                      decoration: BoxDecoration(
+                        color: AppColors.sidebarBg,
+                        borderRadius: BorderRadius.circular(6),
+                        border: Border.all(color: AppColors.primary.withValues(alpha: 0.4)),
+                      ),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Row(
+                            children: [
+                              buildNguoiDanDuongIcon(size: 18, borderRadius: 4),
+                              const SizedBox(width: 6),
+                              const Expanded(
+                                child: Text(
+                                  'Cấu hình kịch bản Người dẫn đường (chạy native trên thiết bị Android)',
+                                  style: TextStyle(fontSize: 12, fontWeight: FontWeight.bold, color: AppColors.textWhite),
+                                ),
+                              ),
+                              TextButton.icon(
+                                onPressed: () async {
+                                  final sacService = SmartAutoClickerService();
+                                  final socks5 = Socks5ProxyService();
+                                  String? resolvedSerial;
+                                  String? deviceLabel;
+
+                                  for (final ipKey in selectedIps) {
+                                    final persona = _personasMap[ipKey];
+                                    if (persona == null) continue;
+                                    if (persona.useExternalDevice &&
+                                        (persona.externalDeviceAddress?.trim().isNotEmpty ?? false)) {
+                                      final addr = persona.externalDeviceAddress!.trim();
+                                      try {
+                                        await socks5.connectRemoteDevice(addr);
+                                      } catch (_) {}
+                                      resolvedSerial = addr;
+                                      deviceLabel = '${persona.name} ($addr)';
+                                      break;
+                                    }
+                                    final runningSerial = await socks5.getRunningDeviceSerialForIp(
+                                      persona.ip,
+                                      entryKey: persona.effectiveEntryKey,
+                                    );
+                                    if (runningSerial != null && runningSerial.isNotEmpty) {
+                                      resolvedSerial = runningSerial;
+                                      deviceLabel = '${persona.name} ($runningSerial)';
+                                      break;
+                                    }
+                                    if (LdPlayerAdbParser.isAdbConnectedId(persona.avdName)) {
+                                      final parsed = LdPlayerAdbParser.parseAdbSerial(persona.avdName);
+                                      if (parsed != null && parsed.isNotEmpty) {
+                                        resolvedSerial = parsed;
+                                        deviceLabel = '${persona.name} ($parsed)';
+                                        break;
+                                      }
+                                    }
+                                  }
+
+                                  if (resolvedSerial == null) {
+                                    final online = await sacService.listOnlineAdbDevices();
+                                    if (online.isNotEmpty) {
+                                      resolvedSerial = online.first;
+                                      deviceLabel = online.first;
+                                    }
+                                  }
+
+                                  if (!dialogCtx.mounted) return;
+                                  if (resolvedSerial == null) {
+                                    AppToast.warning(
+                                      dialogCtx,
+                                      'Chưa phát hiện thiết bị Android nào đang kết nối ADB. Hãy mở thiết bị hoặc chọn nhân vật có thiết bị ngoại vi.',
+                                    );
+                                    return;
+                                  }
+
+                                  final chosen = await showSmartAutoClickerDeviceDialog(
+                                    dialogCtx,
+                                    serial: resolvedSerial,
+                                    deviceLabel: deviceLabel,
+                                    selectionMode: true,
+                                  );
+                                  if (chosen != null && dialogCtx.mounted) {
+                                    setDialogState(() {
+                                      clickerScenarioCtrl.text = chosen.name;
+                                      clickerScenarioType = chosen.type;
+                                    });
+                                  }
+                                },
+                                icon: const Icon(Icons.radar_rounded, size: 14, color: AppColors.primaryLight),
+                                label: const Text(
+                                  'Quét từ thiết bị',
+                                  style: TextStyle(fontSize: 11, fontWeight: FontWeight.bold, color: AppColors.primaryLight),
+                                ),
+                              ),
+                            ],
+                          ),
+                          const SizedBox(height: 8),
+                          const Text(
+                            '1. Chọn nền tảng mục tiêu:',
+                            style: TextStyle(fontSize: 11.5, fontWeight: FontWeight.w600, color: AppColors.textWhite),
+                          ),
+                          const SizedBox(height: 5),
+                          Wrap(
+                            spacing: 6,
+                            runSpacing: 6,
+                            children: [
+                              for (final spec in SocialPlatformSpec.presets)
+                                InkWell(
+                                  onTap: () {
+                                    setDialogState(() {
+                                      final prevDefaults = SmartScenarioBuilderService.defaultSampleCommentsForPlatform(
+                                        smartClickerPlatformId,
+                                      ).join('\n');
+                                      smartClickerPlatformId = spec.id;
+                                      clickerScenarioCtrl.text = SmartScenarioBuilderService.buildScenarioNameForActions(
+                                        spec,
+                                        effectiveNativeClickerActions(),
+                                      );
+                                      if (smartClickerActions.contains('comment') &&
+                                          commentStyle == 'fixed' &&
+                                          (commentCtrl.text.trim().isEmpty || commentCtrl.text.trim() == prevDefaults)) {
+                                        commentCtrl.text = SmartScenarioBuilderService.defaultSampleCommentsForPlatform(
+                                          spec.id,
+                                        ).join('\n');
+                                      }
+                                    });
+                                  },
+                                  borderRadius: BorderRadius.circular(4),
+                                  child: Container(
+                                    padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 5),
+                                    decoration: BoxDecoration(
+                                      color: smartClickerPlatformId == spec.id
+                                          ? AppColors.primary.withValues(alpha: 0.16)
+                                          : AppColors.cardBg,
+                                      borderRadius: BorderRadius.circular(4),
+                                      border: Border.all(
+                                        color: smartClickerPlatformId == spec.id
+                                            ? AppColors.primaryLight
+                                            : AppColors.borderDark,
+                                      ),
+                                    ),
+                                    child: Text(
+                                      spec.displayName,
+                                      style: TextStyle(
+                                        fontSize: 11,
+                                        fontWeight: FontWeight.w600,
+                                        color: smartClickerPlatformId == spec.id
+                                            ? AppColors.primaryLight
+                                            : AppColors.textBody,
+                                      ),
+                                    ),
+                                  ),
+                                ),
+                            ],
+                          ),
+                          const SizedBox(height: 10),
+                          const Text(
+                            '2. Tổ hợp hành động thực hiện:',
+                            style: TextStyle(fontSize: 11.5, fontWeight: FontWeight.w600, color: AppColors.textWhite),
+                          ),
+                          const SizedBox(height: 6),
+                          Wrap(
+                            spacing: 6,
+                            runSpacing: 6,
+                            children: [
+                              for (final act in const [
+                                ('scroll', 'Lướt tự nhiên', Icons.swipe_vertical_rounded),
+                                ('watch_video', 'Dừng xem video', Icons.play_circle_outline_rounded),
+                                ('view_photo', 'Xem hình', Icons.photo_library_outlined),
+                                ('like', 'Bấm Like / Tim', Icons.favorite_rounded),
+                                ('comment', 'Bình luận', Icons.mode_comment_rounded),
+                                ('subscribe', 'Follow / Đăng ký', Icons.person_add_alt_1_rounded),
+                                ('dismiss_popup', 'Đóng popup / QC', Icons.close_fullscreen_rounded),
+                              ])
+                                _buildMultiActionToggleChip(
+                                  label: act.$2,
+                                  icon: act.$3,
+                                  selected: smartClickerActions.contains(act.$1),
+                                  onTap: () => setDialogState(() {
+                                    if (smartClickerActions.contains(act.$1)) {
+                                      if (smartClickerActions.length > 1) {
+                                        smartClickerActions.remove(act.$1);
+                                      }
+                                    } else {
+                                      smartClickerActions.add(act.$1);
+                                      if (act.$1 == 'comment' &&
+                                          commentStyle == 'fixed' &&
+                                          commentCtrl.text.trim().isEmpty) {
+                                        commentCtrl.text = SmartScenarioBuilderService.defaultSampleCommentsForPlatform(
+                                          smartClickerPlatformId,
+                                        ).join('\n');
+                                      }
+                                    }
+                                    final spec = SocialPlatformSpec.resolve(platformOrHint: smartClickerPlatformId);
+                                    clickerScenarioCtrl.text = SmartScenarioBuilderService.buildScenarioNameForActions(
+                                      spec,
+                                      effectiveNativeClickerActions(),
+                                    );
+                                  }),
+                                ),
+                            ],
+                          ),
+                          if (smartClickerActions.contains('comment')) ...[
+                            const SizedBox(height: 10),
+                            const Text(
+                              'Cách viết bình luận:',
+                              style: TextStyle(fontSize: 11.5, fontWeight: FontWeight.w600, color: AppColors.textWhite),
+                            ),
+                            const SizedBox(height: 5),
+                            Wrap(
+                              spacing: 6,
+                              runSpacing: 6,
+                              children: [
+                                _buildTypeRadio(
+                                  'ai_contextual',
+                                  'AI đọc bài & tự bình luận (tự nhiên)',
+                                  Icons.auto_awesome_rounded,
+                                  commentStyle,
+                                  (v) => setDialogState(() {
+                                    final defaultStatic = SmartScenarioBuilderService.defaultSampleCommentsForPlatform(
+                                      smartClickerPlatformId,
+                                    ).join('\n');
+                                    commentStyle = v;
+                                    if (commentCtrl.text.trim() == defaultStatic) {
+                                      commentCtrl.clear();
+                                    }
+                                    final spec = SocialPlatformSpec.resolve(platformOrHint: smartClickerPlatformId);
+                                    clickerScenarioCtrl.text = SmartScenarioBuilderService.buildScenarioNameForActions(
+                                      spec,
+                                      effectiveNativeClickerActions(),
+                                    );
+                                  }),
+                                ),
+                                _buildTypeRadio(
+                                  'fixed',
+                                  'Câu mẫu cố định (0 token)',
+                                  Icons.format_list_bulleted_rounded,
+                                  commentStyle,
+                                  (v) => setDialogState(() {
+                                    commentStyle = v;
+                                    if (commentCtrl.text.trim().isEmpty) {
+                                      commentCtrl.text = SmartScenarioBuilderService.defaultSampleCommentsForPlatform(
+                                        smartClickerPlatformId,
+                                      ).join('\n');
+                                    }
+                                    final spec = SocialPlatformSpec.resolve(platformOrHint: smartClickerPlatformId);
+                                    clickerScenarioCtrl.text = SmartScenarioBuilderService.buildScenarioNameForActions(
+                                      spec,
+                                      effectiveNativeClickerActions(),
+                                    );
+                                  }),
+                                ),
+                              ],
+                            ),
+                            const SizedBox(height: 8),
+                            if (commentStyle == 'ai_contextual') ...[
+                              Container(
+                                width: double.infinity,
+                                padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+                                decoration: BoxDecoration(
+                                  color: AppColors.accent.withValues(alpha: 0.08),
+                                  borderRadius: BorderRadius.circular(5),
+                                  border: Border.all(color: AppColors.accent.withValues(alpha: 0.3)),
+                                ),
+                                child: const Text(
+                                  'Chế độ Lai AI: Người dẫn đường vẫn tự lướt, bấm Like/Tim, Follow với 0 token. Định kỳ mỗi ~20 giây hệ thống sẽ tạm dừng, đọc nội dung bài viết/video thật đang mở và gọi AI viết 1 bình luận đúng sắc thái & tính cách nhân vật (tự bỏ qua bài quảng cáo).',
+                                  style: TextStyle(fontSize: 11, color: AppColors.textBody, height: 1.35),
+                                ),
+                              ),
+                              const SizedBox(height: 8),
+                              const Text(
+                                'Gợi ý phong cách bình luận cho AI (tùy chọn — để trống AI tự thích ứng theo bài):',
+                                style: TextStyle(fontSize: 11.5, fontWeight: FontWeight.w600, color: AppColors.textWhite),
+                              ),
+                              const SizedBox(height: 5),
+                              TextField(
+                                controller: commentCtrl,
+                                minLines: 2,
+                                maxLines: 3,
+                                style: const TextStyle(fontSize: 12, color: AppColors.textWhite),
+                                decoration: const InputDecoration(
+                                  contentPadding: EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+                                  hintText: 'Ví dụ: Bình luận ngắn gọn dưới 15 từ, giọng thân thiện tự nhiên như người xem thật...',
+                                  hintStyle: TextStyle(fontSize: 11.5, color: AppColors.textDim),
+                                ),
+                              ),
+                            ] else ...[
+                              Row(
+                                children: [
+                                  const Expanded(
+                                    child: Text(
+                                      'Danh sách câu bình luận mẫu xoay vòng (mỗi dòng 1 câu, 0 token AI):',
+                                      style: TextStyle(fontSize: 11.5, fontWeight: FontWeight.w600, color: AppColors.textWhite),
+                                    ),
+                                  ),
+                                  InkWell(
+                                    onTap: isGeneratingSampleComments
+                                        ? null
+                                        : () async {
+                                            setDialogState(() => isGeneratingSampleComments = true);
+                                            final generated = await SmartScenarioBuilderService().generateSampleCommentsWithAi(
+                                              platformId: smartClickerPlatformId,
+                                              topicHint: '${titleCtrl.text.trim()} ${urlCtrl.text.trim()}'.trim(),
+                                            );
+                                            if (!dialogCtx.mounted) return;
+                                            setDialogState(() {
+                                              commentCtrl.text = generated.join('\n');
+                                              isGeneratingSampleComments = false;
+                                            });
+                                          },
+                                    borderRadius: BorderRadius.circular(4),
+                                    child: Container(
+                                      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+                                      decoration: BoxDecoration(
+                                        color: AppColors.primary.withValues(alpha: 0.14),
+                                        borderRadius: BorderRadius.circular(4),
+                                        border: Border.all(color: AppColors.primary.withValues(alpha: 0.45)),
+                                      ),
+                                      child: Row(
+                                        mainAxisSize: MainAxisSize.min,
+                                        children: [
+                                          if (isGeneratingSampleComments)
+                                            const SizedBox(
+                                              width: 11,
+                                              height: 11,
+                                              child: CircularProgressIndicator(strokeWidth: 1.5, color: AppColors.primaryLight),
+                                            )
+                                          else
+                                            const Icon(Icons.auto_awesome_rounded, size: 12, color: AppColors.primaryLight),
+                                          const SizedBox(width: 4),
+                                          Text(
+                                            isGeneratingSampleComments ? 'Đang tạo...' : 'AI tạo mới',
+                                            style: const TextStyle(
+                                              fontSize: 10.5,
+                                              fontWeight: FontWeight.bold,
+                                              color: AppColors.primaryLight,
+                                            ),
+                                          ),
+                                        ],
+                                      ),
+                                    ),
+                                  ),
+                                ],
+                              ),
+                              const SizedBox(height: 5),
+                              TextField(
+                                controller: commentCtrl,
+                                minLines: 3,
+                                maxLines: 5,
+                                style: const TextStyle(fontSize: 12, color: AppColors.textWhite),
+                                decoration: const InputDecoration(
+                                  contentPadding: EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+                                  hintText: 'Video hay quá bác ơi!\nNội dung chất lượng thật sự\nCảm ơn đã chia sẻ nha',
+                                  hintStyle: TextStyle(fontSize: 11.5, color: AppColors.textDim),
+                                ),
+                              ),
+                            ],
+                          ],
+                          if (learnedClickers.isNotEmpty) ...[
+                            const SizedBox(height: 10),
+                            const Text(
+                              'Hoặc chọn nhanh kịch bản từ kho AI đã học:',
+                              style: TextStyle(fontSize: 11, fontWeight: FontWeight.w600, color: AppColors.textMuted),
+                            ),
+                            const SizedBox(height: 5),
+                            Wrap(
+                              spacing: 6,
+                              runSpacing: 6,
+                              children: [
+                                for (final k in learnedClickers.take(6))
+                                  InkWell(
+                                    onTap: () => setDialogState(() {
+                                      clickerScenarioCtrl.text = k.scenarioName;
+                                      clickerScenarioType = 'smart';
+                                    }),
+                                    borderRadius: BorderRadius.circular(4),
+                                    child: Container(
+                                      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+                                      decoration: BoxDecoration(
+                                        color: clickerScenarioCtrl.text.trim().toLowerCase() ==
+                                                k.scenarioName.toLowerCase()
+                                            ? AppColors.accent.withValues(alpha: 0.16)
+                                            : AppColors.cardBg,
+                                        borderRadius: BorderRadius.circular(4),
+                                        border: Border.all(
+                                          color: clickerScenarioCtrl.text.trim().toLowerCase() ==
+                                                  k.scenarioName.toLowerCase()
+                                              ? AppColors.accent
+                                              : AppColors.borderDark,
+                                        ),
+                                      ),
+                                      child: Row(
+                                        mainAxisSize: MainAxisSize.min,
+                                        children: [
+                                          const Icon(Icons.auto_awesome_rounded, size: 11, color: AppColors.accent),
+                                          const SizedBox(width: 4),
+                                          Text(
+                                            k.scenarioName,
+                                            style: const TextStyle(fontSize: 10.5, fontWeight: FontWeight.w600, color: AppColors.textWhite),
+                                          ),
+                                        ],
+                                      ),
+                                    ),
+                                  ),
+                              ],
+                            ),
+                          ],
+                          const SizedBox(height: 10),
+                          const Text('3. Tên kịch bản Người dẫn đường (tự đồng bộ theo nền tảng & hành động):', style: TextStyle(fontSize: 11.5, fontWeight: FontWeight.w600, color: AppColors.textWhite)),
+                          const SizedBox(height: 5),
+                          SizedBox(
+                            height: 36,
+                            child: TextField(
+                              controller: clickerScenarioCtrl,
+                              style: const TextStyle(fontSize: 12, color: AppColors.textWhite),
+                              decoration: const InputDecoration(
+                                contentPadding: EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+                                hintText: 'Ví dụ: Facebook Smart Like hoặc Facebook Smart Like + Comment',
+                                hintStyle: TextStyle(fontSize: 11.5, color: AppColors.textDim),
+                              ),
+                            ),
+                          ),
+                          const SizedBox(height: 10),
+                          Row(
+                            children: [
+                              Expanded(
+                                flex: 3,
+                                child: Column(
+                                  crossAxisAlignment: CrossAxisAlignment.start,
+                                  children: [
+                                    const Text('Loại kịch bản:', style: TextStyle(fontSize: 11.5, fontWeight: FontWeight.w600, color: AppColors.textWhite)),
+                                    const SizedBox(height: 5),
+                                    Wrap(
+                                      spacing: 6,
+                                      children: [
+                                        _buildTypeRadio('auto', 'Tự động', Icons.auto_awesome_rounded, clickerScenarioType, (v) => setDialogState(() => clickerScenarioType = v)),
+                                        _buildTypeRadio('smart', 'Smart (OCR/Ảnh)', Icons.visibility_rounded, clickerScenarioType, (v) => setDialogState(() => clickerScenarioType = v)),
+                                        _buildTypeRadio('dumb', 'Dumb (Chạm/Vuốt)', Icons.swipe_rounded, clickerScenarioType, (v) => setDialogState(() => clickerScenarioType = v)),
+                                      ],
+                                    ),
+                                  ],
+                                ),
+                              ),
+                              const SizedBox(width: 10),
+                              Expanded(
+                                flex: 2,
+                                child: Column(
+                                  crossAxisAlignment: CrossAxisAlignment.start,
+                                  children: [
+                                    const Text('Thời lượng chạy (giây, 0 = liên tục):', style: TextStyle(fontSize: 11.5, fontWeight: FontWeight.w600, color: AppColors.textWhite)),
+                                    const SizedBox(height: 5),
+                                    SizedBox(
+                                      height: 36,
+                                      child: TextField(
+                                        controller: clickerDurationCtrl,
+                                        keyboardType: TextInputType.number,
+                                        onChanged: (_) => setDialogState(() {}),
+                                        style: const TextStyle(fontSize: 12, fontFamily: 'monospace', color: AppColors.primaryLight),
+                                        decoration: const InputDecoration(
+                                          contentPadding: EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+                                          hintText: '0 = liên tục',
+                                          hintStyle: TextStyle(fontSize: 11.5, color: AppColors.textDim),
+                                          suffixText: 's',
+                                        ),
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                            ],
+                          ),
+                          const SizedBox(height: 6),
+                          Wrap(
+                            spacing: 6,
+                            runSpacing: 6,
+                            children: [
+                              for (final preset in const [
+                                ('Liên tục (0)', 0),
+                                ('1 phút', 60),
+                                ('3 phút', 180),
+                                ('5 phút', 300),
+                                ('15 phút', 900),
+                                ('30 phút', 1800),
+                              ])
+                                InkWell(
+                                  onTap: () => setDialogState(() => clickerDurationCtrl.text = '${preset.$2}'),
+                                  borderRadius: BorderRadius.circular(4),
+                                  child: Container(
+                                    padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 3),
+                                    decoration: BoxDecoration(
+                                      color: clickerDurationCtrl.text.trim() == '${preset.$2}'
+                                          ? AppColors.primary.withValues(alpha: 0.16)
+                                          : AppColors.cardBg,
+                                      borderRadius: BorderRadius.circular(4),
+                                      border: Border.all(
+                                        color: clickerDurationCtrl.text.trim() == '${preset.$2}'
+                                            ? AppColors.primaryLight
+                                            : AppColors.borderDark,
+                                      ),
+                                    ),
+                                    child: Text(
+                                      preset.$1,
+                                      style: TextStyle(
+                                        fontSize: 10.5,
+                                        fontWeight: clickerDurationCtrl.text.trim() == '${preset.$2}'
+                                            ? FontWeight.bold
+                                            : FontWeight.normal,
+                                        color: clickerDurationCtrl.text.trim() == '${preset.$2}'
+                                            ? AppColors.primaryLight
+                                            : AppColors.textBody,
+                                      ),
+                                    ),
+                                  ),
+                                ),
+                            ],
+                          ),
+                          const SizedBox(height: 8),
+                          InkWell(
+                            onTap: () => setDialogState(() => clickerHideMenu = !clickerHideMenu),
+                            borderRadius: BorderRadius.circular(4),
+                            child: Row(
+                              children: [
+                                SizedBox(
+                                  width: 18,
+                                  height: 18,
+                                  child: Checkbox(
+                                    value: clickerHideMenu,
+                                    onChanged: (v) => setDialogState(() => clickerHideMenu = v ?? false),
+                                    activeColor: AppColors.primary,
+                                    checkColor: const Color(0xFF070B14),
+                                    side: const BorderSide(color: AppColors.borderLight),
+                                  ),
+                                ),
+                                const SizedBox(width: 8),
+                                const Expanded(
+                                  child: Text(
+                                    'Ẩn thanh menu nổi Người dẫn đường trong lúc chạy (khuyên bật để tránh chạm nhầm vào nút cấu hình)',
+                                    style: TextStyle(fontSize: 11.5, color: AppColors.textBody),
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                          const SizedBox(height: 6),
+                          InkWell(
+                            onTap: () => setDialogState(() => showClickerAdvanced = !showClickerAdvanced),
+                            borderRadius: BorderRadius.circular(4),
+                            child: Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                Icon(
+                                  showClickerAdvanced ? Icons.expand_less_rounded : Icons.expand_more_rounded,
+                                  size: 16,
+                                  color: AppColors.textMuted,
+                                ),
+                                const SizedBox(width: 4),
+                                const Text(
+                                  'Tùy chọn nâng cao (Custom Broadcast Action)',
+                                  style: TextStyle(fontSize: 11, color: AppColors.textMuted),
+                                ),
+                              ],
+                            ),
+                          ),
+                          if (showClickerAdvanced) ...[
+                            const SizedBox(height: 6),
+                            SizedBox(
+                              height: 36,
+                              child: TextField(
+                                controller: clickerBroadcastCtrl,
+                                style: const TextStyle(fontSize: 11.5, fontFamily: 'monospace', color: AppColors.accentCyan),
+                                decoration: const InputDecoration(
+                                  contentPadding: EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+                                  hintText: 'Ví dụ: com.mxh.TRIGGER_FEED_FARM (để trống nếu không dùng)',
+                                  hintStyle: TextStyle(fontSize: 11.5, color: AppColors.textDim),
+                                ),
+                              ),
+                            ),
+                          ],
+                        ],
+                      ),
+                    ),
+                    const SizedBox(height: 14),
+                  ],
+
+                  // Đường link mục tiêu (Kênh YouTube / Facebook / TikTok, 1 hoặc nhiều dòng)
+                  Text(
+                    taskType == 'smart_clicker'
+                        ? 'Đường dẫn mở app / kênh trước khi chạy kịch bản (tùy chọn):'
+                        : (taskType == 'channel_engage' && targetType == 'channel')
+                            ? 'Link kênh YouTube / tài khoản Facebook / TikTok (có thể nhập nhiều dòng hoặc @handle):'
+                            : (taskType == 'channel_engage' && targetType == 'feed')
+                                ? 'Chọn nền tảng hoặc URL bảng tin cần lướt:'
+                                : 'Đường dẫn bài viết / video / livestream:',
+                    style: const TextStyle(fontSize: 12, fontWeight: FontWeight.bold, color: AppColors.textWhite),
+                  ),
+                  if (taskType == 'channel_engage' && targetType == 'feed') ...[
+                    const SizedBox(height: 6),
+                    Wrap(
+                      spacing: 6,
+                      runSpacing: 6,
+                      children: [
+                        for (final plat in const [
+                          ('YouTube', 'https://www.youtube.com'),
+                          ('Facebook', 'https://www.facebook.com'),
+                          ('TikTok', 'https://www.tiktok.com'),
+                          ('Instagram', 'https://www.instagram.com'),
+                        ])
+                          InkWell(
+                            onTap: () => setDialogState(() => urlCtrl.text = plat.$2),
+                            borderRadius: BorderRadius.circular(4),
+                            child: Container(
+                              padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 5),
+                              decoration: BoxDecoration(
+                                color: urlCtrl.text.trim() == plat.$2
+                                    ? AppColors.primary.withValues(alpha: 0.16)
+                                    : AppColors.cardBg,
+                                borderRadius: BorderRadius.circular(4),
+                                border: Border.all(
+                                  color: urlCtrl.text.trim() == plat.$2 ? AppColors.primaryLight : AppColors.borderDark,
+                                ),
+                              ),
+                              child: Text(
+                                plat.$1,
+                                style: TextStyle(
+                                  fontSize: 11,
+                                  fontWeight: FontWeight.w600,
+                                  color: urlCtrl.text.trim() == plat.$2 ? AppColors.primaryLight : AppColors.textBody,
+                                ),
+                              ),
+                            ),
+                          ),
+                      ],
+                    ),
+                  ],
                   const SizedBox(height: 6),
                   TextField(
                     controller: urlCtrl,
-                    style: const TextStyle(fontSize: 13, fontFamily: 'monospace'),
-                    decoration: const InputDecoration(
-                      hintText: 'https://www.tiktok.com/@user/video/... hoặc Facebook/Youtube',
-                      prefixIcon: Icon(Icons.link_rounded, size: 18),
-                      isDense: true,
+                    minLines: (taskType == 'channel_engage' && targetType == 'channel') ? 2 : 1,
+                    maxLines: (taskType == 'channel_engage' && targetType == 'channel') ? 4 : 1,
+                    style: const TextStyle(fontSize: 12.5, fontFamily: 'monospace', color: AppColors.textWhite),
+                    decoration: InputDecoration(
+                      contentPadding: const EdgeInsets.symmetric(horizontal: 10, vertical: 9),
+                      hintText: (taskType == 'channel_engage' && targetType == 'channel')
+                          ? 'https://www.youtube.com/@TenKenh\nhttps://www.facebook.com/tenpage\nhttps://www.tiktok.com/@tenuser'
+                          : 'https://www.tiktok.com/@user/video/... hoặc Facebook/YouTube',
+                      hintStyle: const TextStyle(fontSize: 11.5, color: AppColors.textDim),
+                      prefixIcon: const Icon(Icons.link_rounded, size: 17, color: AppColors.textMuted),
                     ),
                   ),
                   const SizedBox(height: 14),
 
-                  // Nội dung comment / bài viết nếu chọn comment hoặc post
-                  if (taskType == 'comment' || taskType == 'post') ...[
+                  // Nội dung comment / bài viết khi bật bình luận, livestream hoặc đăng bài
+                  if (taskType == 'post' ||
+                      taskType == 'livestream' ||
+                      (taskType == 'channel_engage' && selectedActions.contains('comment'))) ...[
                     Text(
                       taskType == 'post'
                           ? 'Nội dung bài viết / caption (tùy chọn):'
-                          : 'Nội dung comment (hoặc gợi ý cho AI tự sinh):',
+                          : taskType == 'livestream'
+                              ? 'Bình luận tương tác trong livestream (tùy chọn):'
+                              : 'Cách viết bình luận:',
                       style: const TextStyle(fontSize: 12, fontWeight: FontWeight.bold, color: AppColors.textWhite),
                     ),
+                    if (taskType == 'channel_engage' && selectedActions.contains('comment')) ...[
+                      const SizedBox(height: 6),
+                      Wrap(
+                        spacing: 6,
+                        runSpacing: 6,
+                        children: [
+                          _buildTypeRadio(
+                            'ai_contextual',
+                            'AI tự đọc bài viết câu tự nhiên theo nhân vật',
+                            Icons.auto_awesome_rounded,
+                            commentStyle,
+                            (v) => setDialogState(() => commentStyle = v),
+                          ),
+                          _buildTypeRadio(
+                            'fixed',
+                            'Dùng câu mẫu (mỗi dòng 1 mẫu)',
+                            Icons.format_list_bulleted_rounded,
+                            commentStyle,
+                            (v) => setDialogState(() => commentStyle = v),
+                          ),
+                        ],
+                      ),
+                    ],
                     const SizedBox(height: 6),
                     TextField(
                       controller: commentCtrl,
-                      maxLines: 2,
-                      style: const TextStyle(fontSize: 13),
+                      minLines: 2,
+                      maxLines: 3,
+                      style: const TextStyle(fontSize: 12.5, color: AppColors.textWhite),
                       decoration: InputDecoration(
+                        contentPadding: const EdgeInsets.symmetric(horizontal: 10, vertical: 9),
                         hintText: taskType == 'post'
                             ? 'Nhập nội dung bài viết hoặc mô tả video...'
-                            : 'Nhập nội dung mẫu hoặc chỉ định phong cách bình luận...',
-                        isDense: true,
+                            : (commentStyle == 'fixed'
+                                ? 'Nhập mỗi dòng 1 câu bình luận mẫu để các nhân vật xoay vòng...'
+                                : 'Tùy chọn: gợi ý phong cách bình luận (vd: khen tự nhiên, hỏi thêm chi tiết, ngắn gọn thân thiện)...'),
+                        hintStyle: const TextStyle(fontSize: 11.5, color: AppColors.textDim),
                       ),
                     ),
                     const SizedBox(height: 14),
@@ -330,6 +1358,31 @@ class _CalendarScreenState extends State<CalendarScreen> {
                           ],
                         ),
                       ),
+                    ],
+                  ),
+                  const SizedBox(height: 12),
+
+                  // Tần suất lặp lại lịch trình
+                  const Text('Tần suất lặp lại tự động:', style: TextStyle(fontSize: 12, fontWeight: FontWeight.bold, color: AppColors.textWhite)),
+                  const SizedBox(height: 6),
+                  Wrap(
+                    spacing: 6,
+                    runSpacing: 6,
+                    children: [
+                      for (final rec in const [
+                        ('once', 'Chạy 1 lần', Icons.looks_one_outlined),
+                        ('daily', 'Hàng ngày', Icons.repeat_rounded),
+                        ('every_6h', 'Mỗi 6 giờ', Icons.update_rounded),
+                        ('every_12h', 'Mỗi 12 giờ', Icons.schedule_rounded),
+                        ('weekly', 'Hàng tuần', Icons.date_range_rounded),
+                      ])
+                        _buildTypeRadio(
+                          rec.$1,
+                          rec.$2,
+                          rec.$3,
+                          recurrenceRule,
+                          (v) => setDialogState(() => recurrenceRule = v),
+                        ),
                     ],
                   ),
                   const SizedBox(height: 14),
@@ -461,24 +1514,22 @@ class _CalendarScreenState extends State<CalendarScreen> {
                           const SizedBox(height: 8),
 
                           // Ô tìm kiếm nhân vật theo tên hoặc IP
-                          Container(
+                          SizedBox(
                             height: 36,
-                            decoration: BoxDecoration(
-                              color: AppColors.inputBg,
-                              borderRadius: BorderRadius.circular(6),
-                              border: Border.all(color: AppColors.borderDark),
-                            ),
                             child: TextField(
                               controller: searchPersonaCtrl,
-                              style: const TextStyle(fontSize: 12.5),
+                              textAlignVertical: TextAlignVertical.center,
+                              style: const TextStyle(fontSize: 12.5, color: AppColors.textWhite),
                               decoration: InputDecoration(
                                 hintText: 'Tìm kiếm nhân vật theo tên hoặc IP...',
                                 hintStyle: const TextStyle(fontSize: 12, color: AppColors.textDim),
                                 prefixIcon: const Icon(Icons.search_rounded, size: 16, color: AppColors.primaryLight),
+                                prefixIconConstraints: const BoxConstraints(minWidth: 36, maxHeight: 36),
                                 suffixIcon: searchPersonaQuery.isNotEmpty
                                     ? IconButton(
                                         icon: const Icon(Icons.clear_rounded, size: 14, color: AppColors.textDim),
                                         padding: EdgeInsets.zero,
+                                        constraints: const BoxConstraints(minWidth: 32, minHeight: 32),
                                         onPressed: () {
                                           searchPersonaCtrl.clear();
                                           setDialogState(() {
@@ -488,11 +1539,8 @@ class _CalendarScreenState extends State<CalendarScreen> {
                                         },
                                       )
                                     : null,
-                                border: InputBorder.none,
-                                enabledBorder: InputBorder.none,
-                                focusedBorder: InputBorder.none,
-                                contentPadding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
-                                isDense: true,
+                                suffixIconConstraints: const BoxConstraints(minWidth: 34, maxHeight: 36),
+                                contentPadding: const EdgeInsets.symmetric(horizontal: 10, vertical: 0),
                               ),
                               onChanged: (val) {
                                 setDialogState(() {
@@ -824,20 +1872,59 @@ class _CalendarScreenState extends State<CalendarScreen> {
               ),
               ElevatedButton.icon(
                 onPressed: () async {
-                  final title = titleCtrl.text.trim();
+                  final rawTitle = titleCtrl.text.trim();
                   final url = urlCtrl.text.trim();
-                  if (title.isEmpty) {
-                    AppToast.warning(dialogCtx, 'Vui lòng nhập tiêu đề kế hoạch');
-                    return;
-                  }
-                  if (url.isEmpty) {
-                    AppToast.warning(dialogCtx, 'Vui lòng nhập link bài viết / video');
+                  final scenarioName = clickerScenarioCtrl.text.trim();
+                  final broadcastAction = clickerBroadcastCtrl.text.trim();
+                  final parsedDuration = int.tryParse(clickerDurationCtrl.text.trim()) ?? 120;
+
+                  final effectiveScenarioNameToSave = (taskType == 'smart_clicker' && scenarioName.isEmpty)
+                      ? SmartScenarioBuilderService.buildScenarioNameForActions(
+                          SocialPlatformSpec.resolve(platformOrHint: smartClickerPlatformId),
+                          effectiveNativeClickerActions(),
+                        )
+                      : scenarioName;
+
+                  if (taskType == 'smart_clicker') {
+                    if (smartClickerActions.contains('comment') &&
+                        commentStyle == 'fixed' &&
+                        commentCtrl.text.trim().isEmpty) {
+                      commentCtrl.text = SmartScenarioBuilderService.defaultSampleCommentsForPlatform(
+                        smartClickerPlatformId,
+                      ).join('\n');
+                    }
+                  } else if (url.isEmpty) {
+                    AppToast.warning(
+                      dialogCtx,
+                      (taskType == 'channel_engage' && targetType == 'channel')
+                          ? 'Vui lòng nhập ít nhất 1 link kênh / tài khoản YouTube, Facebook hoặc TikTok'
+                          : 'Vui lòng nhập đường dẫn mục tiêu',
+                    );
                     return;
                   }
                   if (selectedIps.isEmpty) {
                     AppToast.warning(dialogCtx, 'Vui lòng chọn ít nhất 1 nhân vật');
                     return;
                   }
+
+                  final title = rawTitle.isNotEmpty
+                      ? rawTitle
+                      : _buildAutoTaskTitle(
+                          taskType: taskType,
+                          targetType: targetType,
+                          url: url,
+                          actions: taskType == 'smart_clicker'
+                              ? smartClickerActions.toList()
+                              : selectedActions.toList(),
+                          maxItems: maxItems,
+                          scenarioName: effectiveScenarioNameToSave,
+                        );
+
+                  final effectiveTaskActions = taskType == 'channel_engage'
+                      ? selectedActions.toList()
+                      : (taskType == 'smart_clicker' ? smartClickerActions.toList() : <String>[]);
+                  final effectiveTargetType = taskType == 'channel_engage' ? targetType : 'post';
+                  final effectiveMaxItems = (taskType == 'channel_engage' && targetType != 'post') ? maxItems : 1;
 
                   final scheduledDateTime = DateTime(
                     chosenDate.year,
@@ -852,9 +1939,21 @@ class _CalendarScreenState extends State<CalendarScreen> {
                           existing: editingTask,
                           title: title,
                           taskType: taskType,
-                          executionMode: executionMode,
+                          executionMode: taskType == 'smart_clicker' ? 'device' : executionMode,
                           targetUrl: url,
+                          targetType: effectiveTargetType,
+                          actions: effectiveTaskActions,
+                          maxItems: effectiveMaxItems,
+                          selectionStrategy: selectionStrategy,
+                          recurrenceRule: recurrenceRule,
+                          commentStyle: commentStyle,
                           commentContent: commentCtrl.text.trim(),
+                          clickerScenarioName: effectiveScenarioNameToSave,
+                          clickerScenarioType: clickerScenarioType,
+                          clickerBackupPath: editingTask.clickerBackupPath,
+                          clickerDurationSeconds: parsedDuration < 0 ? 0 : parsedDuration,
+                          clickerBroadcastAction: broadcastAction,
+                          clickerHideMenu: clickerHideMenu,
                           personaIps: selectedIps.toList(),
                           scheduledTime: scheduledDateTime,
                           resetToPending: resetProgressOnSave,
@@ -862,9 +1961,20 @@ class _CalendarScreenState extends State<CalendarScreen> {
                       : await scheduleProvider.createTask(
                           title: title,
                           taskType: taskType,
-                          executionMode: executionMode,
+                          executionMode: taskType == 'smart_clicker' ? 'device' : executionMode,
                           targetUrl: url,
+                          targetType: effectiveTargetType,
+                          actions: effectiveTaskActions,
+                          maxItems: effectiveMaxItems,
+                          selectionStrategy: selectionStrategy,
+                          recurrenceRule: recurrenceRule,
+                          commentStyle: commentStyle,
                           commentContent: commentCtrl.text.trim(),
+                          clickerScenarioName: effectiveScenarioNameToSave,
+                          clickerScenarioType: clickerScenarioType,
+                          clickerDurationSeconds: parsedDuration < 0 ? 0 : parsedDuration,
+                          clickerBroadcastAction: broadcastAction,
+                          clickerHideMenu: clickerHideMenu,
                           personaIps: selectedIps.toList(),
                           scheduledTime: scheduledDateTime,
                         );
@@ -893,6 +2003,126 @@ class _CalendarScreenState extends State<CalendarScreen> {
             ],
           );
         },
+      ),
+    );
+  }
+
+  static String _actionDisplayLabel(String action) => switch (action) {
+        'watch' => 'Xem',
+        'scroll' => 'Lướt tự nhiên',
+        'watch_video' => 'Dừng xem video',
+        'view_photo' => 'Xem hình',
+        'like' => 'Like/Tim',
+        'comment' => 'Bình luận',
+        'subscribe' => 'Theo dõi',
+        'dismiss_popup' => 'Đóng popup',
+        'share' => 'Chia sẻ',
+        'post' => 'Đăng bài',
+        'smart_clicker' => 'Người dẫn đường',
+        _ => action,
+      };
+
+  static String _buildAutoTaskTitle({
+    required String taskType,
+    required String targetType,
+    required String url,
+    required List<String> actions,
+    required int maxItems,
+    required String scenarioName,
+  }) {
+    if (taskType == 'smart_clicker') {
+      return scenarioName.isNotEmpty ? 'Người dẫn đường — $scenarioName' : 'Người dẫn đường tự chạy';
+    }
+    final lower = url.toLowerCase();
+    final plat = lower.contains('youtube') || lower.contains('youtu.be')
+        ? 'YouTube'
+        : lower.contains('tiktok')
+            ? 'TikTok'
+            : lower.contains('facebook') || lower.contains('fb.')
+                ? 'Facebook'
+                : lower.contains('instagram')
+                    ? 'Instagram'
+                    : 'MXH';
+    if (taskType == 'livestream') return 'Xem Livestream $plat';
+    if (taskType == 'post') return 'Đăng bài $plat';
+    final actStr = actions.map(_actionDisplayLabel).join(' + ');
+    final scope = targetType == 'channel'
+        ? 'kênh $plat'
+        : (targetType == 'feed' ? 'bảng tin $plat' : 'bài $plat');
+    final countPart = targetType == 'post' ? '' : ' • $maxItems bài';
+    return 'Tương tác $scope ($actStr$countPart)';
+  }
+
+  Widget _buildQuickPresetChip({
+    required String label,
+    required IconData icon,
+    required VoidCallback onTap,
+    Widget? customIcon,
+  }) {
+    return InkWell(
+      onTap: onTap,
+      borderRadius: BorderRadius.circular(4),
+      child: Container(
+        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 5),
+        decoration: BoxDecoration(
+          color: AppColors.cardBg,
+          borderRadius: BorderRadius.circular(4),
+          border: Border.all(color: AppColors.borderLight),
+        ),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            customIcon ?? Icon(icon, size: 13, color: AppColors.primaryLight),
+            const SizedBox(width: 5),
+            Text(
+              label,
+              style: const TextStyle(fontSize: 11, fontWeight: FontWeight.w600, color: AppColors.textWhite),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildMultiActionToggleChip({
+    required String label,
+    required IconData icon,
+    required bool selected,
+    required VoidCallback onTap,
+  }) {
+    return InkWell(
+      onTap: onTap,
+      borderRadius: BorderRadius.circular(4),
+      child: Container(
+        padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 6),
+        decoration: BoxDecoration(
+          color: selected ? AppColors.primary.withValues(alpha: 0.16) : AppColors.cardBg,
+          borderRadius: BorderRadius.circular(4),
+          border: Border.all(
+            color: selected ? AppColors.primaryLight : AppColors.borderDark,
+          ),
+        ),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Icon(
+              selected ? Icons.check_box_rounded : Icons.check_box_outline_blank_rounded,
+              size: 14,
+              color: selected ? AppColors.primaryLight : AppColors.textDim,
+            ),
+            const SizedBox(width: 5),
+            Icon(icon, size: 13, color: selected ? AppColors.primaryLight : AppColors.textMuted),
+            const SizedBox(width: 4),
+            Text(
+              label,
+              style: TextStyle(
+                fontSize: 11.5,
+                fontWeight: selected ? FontWeight.bold : FontWeight.w500,
+                color: selected ? AppColors.primaryLight : AppColors.textBody,
+              ),
+            ),
+          ],
+        ),
       ),
     );
   }
@@ -962,7 +2192,14 @@ class _CalendarScreenState extends State<CalendarScreen> {
     );
   }
 
-  Widget _buildTypeRadio(String type, String label, IconData icon, String currentType, Function(String) onSelect) {
+  Widget _buildTypeRadio(
+    String type,
+    String label,
+    IconData icon,
+    String currentType,
+    Function(String) onSelect, {
+    Widget? customIcon,
+  }) {
     final isSelected = currentType == type;
     return InkWell(
       onTap: () => onSelect(type),
@@ -979,7 +2216,7 @@ class _CalendarScreenState extends State<CalendarScreen> {
         child: Row(
           mainAxisSize: MainAxisSize.min,
           children: [
-            Icon(icon, size: 14, color: isSelected ? AppColors.primaryLight : AppColors.textMuted),
+            customIcon ?? Icon(icon, size: 14, color: isSelected ? AppColors.primaryLight : AppColors.textMuted),
             const SizedBox(width: 6),
             Text(
               label,
@@ -1268,12 +2505,13 @@ class _CalendarScreenState extends State<CalendarScreen> {
             cellDate.month == provider.selectedDate.month &&
             cellDate.day == provider.selectedDate.day;
 
-        // Đếm số tác vụ trong ngày này
+        // Đếm số tác vụ trong ngày này (mới nhất lên đầu)
         final dayTasks = provider.tasks.where((t) {
           return t.scheduledTime.year == cellDate.year &&
               t.scheduledTime.month == cellDate.month &&
               t.scheduledTime.day == cellDate.day;
-        }).toList();
+        }).toList()
+          ..sort(ScheduleProvider.compareNewestFirst);
 
         return InkWell(
           onTap: () {
@@ -1333,9 +2571,11 @@ class _CalendarScreenState extends State<CalendarScreen> {
                       children: [
                         ...dayTasks.take(2).map((t) {
                           Color tagColor = AppColors.primaryLight;
+                          if (t.taskType == 'channel_engage') tagColor = AppColors.accentCyan;
                           if (t.taskType == 'comment') tagColor = AppColors.accentCyan;
                           if (t.taskType == 'livestream') tagColor = Colors.purpleAccent;
                           if (t.taskType == 'post') tagColor = AppColors.accent;
+                          if (t.taskType == 'smart_clicker') tagColor = AppColors.warning;
 
                           final timeStr = DateFormat('HH:mm').format(t.scheduledTime);
                           final taskLabel = t.title.trim().isNotEmpty ? t.title.trim() : t.taskType;
@@ -1529,7 +2769,10 @@ class _CalendarScreenState extends State<CalendarScreen> {
                                   children: hourTasks.map((t) {
                                     Color tagColor = AppColors.primaryLight;
                                     IconData iconData = Icons.favorite_rounded;
-                                    if (t.taskType == 'comment') {
+                                    if (t.taskType == 'channel_engage') {
+                                      tagColor = AppColors.accentCyan;
+                                      iconData = Icons.hub_rounded;
+                                    } else if (t.taskType == 'comment') {
                                       tagColor = AppColors.accentCyan;
                                       iconData = Icons.mode_comment_rounded;
                                     } else if (t.taskType == 'livestream') {
@@ -1538,6 +2781,9 @@ class _CalendarScreenState extends State<CalendarScreen> {
                                     } else if (t.taskType == 'post') {
                                       tagColor = AppColors.accent;
                                       iconData = Icons.post_add_rounded;
+                                    } else if (t.taskType == 'smart_clicker') {
+                                      tagColor = AppColors.warning;
+                                      iconData = Icons.touch_app_rounded;
                                     }
 
                                     final timeStr = DateFormat('HH:mm').format(t.scheduledTime);
@@ -1736,7 +2982,8 @@ class _CalendarScreenState extends State<CalendarScreen> {
                               t.scheduledTime.month == day.month &&
                               t.scheduledTime.day == day.day &&
                               t.scheduledTime.hour == hour;
-                        }).toList();
+                        }).toList()
+                          ..sort(ScheduleProvider.compareNewestFirst);
 
                         final isTodayCell = day.year == today.year &&
                             day.month == today.month &&
@@ -1766,9 +3013,11 @@ class _CalendarScreenState extends State<CalendarScreen> {
                                 crossAxisAlignment: CrossAxisAlignment.stretch,
                                 children: cellTasks.map((t) {
                                   Color tagColor = AppColors.primaryLight;
+                                  if (t.taskType == 'channel_engage') tagColor = AppColors.accentCyan;
                                   if (t.taskType == 'comment') tagColor = AppColors.accentCyan;
                                   if (t.taskType == 'livestream') tagColor = Colors.purpleAccent;
                                   if (t.taskType == 'post') tagColor = AppColors.accent;
+                                  if (t.taskType == 'smart_clicker') tagColor = AppColors.warning;
 
                                   final timeStr = DateFormat('HH:mm').format(t.scheduledTime);
                                   final label = t.title.trim().isNotEmpty ? t.title.trim() : t.taskType;
@@ -1874,7 +3123,7 @@ class _CalendarScreenState extends State<CalendarScreen> {
                 t.scheduledTime.month == date.month &&
                 t.scheduledTime.day == date.day;
           }).toList()
-            ..sort((a, b) => a.scheduledTime.compareTo(b.scheduledTime));
+            ..sort(ScheduleProvider.compareNewestFirst);
 
           final attentionCount = dayTasks.where((t) => t.needsAttention).length;
 
@@ -2335,7 +3584,13 @@ class _CalendarScreenState extends State<CalendarScreen> {
     IconData typeIcon = Icons.favorite_rounded;
     String typeLabel = 'Like / Tim';
 
-    if (task.taskType == 'comment') {
+    if (task.taskType == 'channel_engage') {
+      typeColor = AppColors.accentCyan;
+      typeIcon = Icons.hub_rounded;
+      typeLabel = task.targetType == 'channel'
+          ? 'Kênh / Tài khoản'
+          : (task.targetType == 'feed' ? 'Lướt bảng tin' : 'Đa hành động');
+    } else if (task.taskType == 'comment') {
       typeColor = AppColors.accentCyan;
       typeIcon = Icons.mode_comment_rounded;
       typeLabel = 'Bình luận';
@@ -2347,6 +3602,10 @@ class _CalendarScreenState extends State<CalendarScreen> {
       typeColor = AppColors.accent;
       typeIcon = Icons.post_add_rounded;
       typeLabel = 'Đăng bài';
+    } else if (task.taskType == 'smart_clicker') {
+      typeColor = AppColors.warning;
+      typeIcon = Icons.touch_app_rounded;
+      typeLabel = 'Người dẫn đường';
     }
 
     final isCompleted = task.status == 'completed';
@@ -2367,7 +3626,10 @@ class _CalendarScreenState extends State<CalendarScreen> {
               child: Row(
                 mainAxisSize: MainAxisSize.min,
                 children: [
-                  Icon(typeIcon, size: 12, color: typeColor),
+                  if (task.taskType == 'smart_clicker')
+                    buildNguoiDanDuongIcon(size: 13, borderRadius: 3)
+                  else
+                    Icon(typeIcon, size: 12, color: typeColor),
                   const SizedBox(width: 4),
                   Text(typeLabel, style: TextStyle(fontSize: 10.5, fontWeight: FontWeight.bold, color: typeColor)),
                 ],
@@ -2421,28 +3683,126 @@ class _CalendarScreenState extends State<CalendarScreen> {
           task.title,
           style: const TextStyle(fontSize: 14, fontWeight: FontWeight.bold, color: AppColors.textWhite),
         ),
-        const SizedBox(height: 6),
-
-        Container(
-          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
-          decoration: BoxDecoration(
-            color: AppColors.inputBg,
-            borderRadius: BorderRadius.circular(6),
-            border: Border.all(color: AppColors.borderDark),
-          ),
-          child: Row(
+        if (task.isChannelEngage || task.isRecurring || task.actions.length > 1) ...[
+          const SizedBox(height: 6),
+          Wrap(
+            spacing: 6,
+            runSpacing: 4,
             children: [
-              const Icon(Icons.link_rounded, size: 14, color: AppColors.textDim),
-              const SizedBox(width: 6),
-              Expanded(
-                child: SelectableText(
-                  task.targetUrl,
-                  style: const TextStyle(fontSize: 11.5, fontFamily: 'monospace', color: AppColors.primaryLight),
+              for (final a in task.effectiveActions)
+                Container(
+                  padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                  decoration: BoxDecoration(
+                    color: AppColors.cardBg,
+                    borderRadius: BorderRadius.circular(3),
+                    border: Border.all(color: AppColors.borderDark),
+                  ),
+                  child: Text(
+                    _actionDisplayLabel(a),
+                    style: const TextStyle(fontSize: 10, fontWeight: FontWeight.w600, color: AppColors.textBody),
+                  ),
                 ),
-              ),
+              if (task.targetType != 'post')
+                Container(
+                  padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                  decoration: BoxDecoration(
+                    color: AppColors.primary.withValues(alpha: 0.14),
+                    borderRadius: BorderRadius.circular(3),
+                    border: Border.all(color: AppColors.primary.withValues(alpha: 0.35)),
+                  ),
+                  child: Text(
+                    '${task.maxItems} bài • ${task.selectionStrategyLabel}',
+                    style: const TextStyle(fontSize: 10, fontWeight: FontWeight.w600, color: AppColors.primaryLight),
+                  ),
+                ),
+              if (task.isRecurring)
+                Container(
+                  padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                  decoration: BoxDecoration(
+                    color: AppColors.accent.withValues(alpha: 0.14),
+                    borderRadius: BorderRadius.circular(3),
+                    border: Border.all(color: AppColors.accent.withValues(alpha: 0.35)),
+                  ),
+                  child: Text(
+                    'Lặp: ${task.recurrenceLabel}',
+                    style: const TextStyle(fontSize: 10, fontWeight: FontWeight.w600, color: AppColors.accent),
+                  ),
+                ),
             ],
           ),
-        ),
+        ],
+        const SizedBox(height: 6),
+
+        if (task.targetUrl.trim().isNotEmpty)
+          Container(
+            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+            decoration: BoxDecoration(
+              color: AppColors.inputBg,
+              borderRadius: BorderRadius.circular(6),
+              border: Border.all(color: AppColors.borderDark),
+            ),
+            child: Row(
+              children: [
+                const Icon(Icons.link_rounded, size: 14, color: AppColors.textDim),
+                const SizedBox(width: 6),
+                Expanded(
+                  child: SelectableText(
+                    task.targetUrl,
+                    style: const TextStyle(fontSize: 11.5, fontFamily: 'monospace', color: AppColors.primaryLight),
+                  ),
+                ),
+              ],
+            ),
+          ),
+
+        if (task.isSmartClicker) ...[
+          const SizedBox(height: 8),
+          Container(
+            width: double.infinity,
+            padding: const EdgeInsets.all(10),
+            decoration: BoxDecoration(
+              color: AppColors.sidebarBg,
+              borderRadius: BorderRadius.circular(6),
+              border: Border.all(color: AppColors.primary.withValues(alpha: 0.35)),
+            ),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  'Kịch bản: ${task.clickerScenarioName?.isNotEmpty == true ? task.clickerScenarioName! : '(AI tự học theo ứng dụng)'} • Loại: ${task.clickerScenarioType.toUpperCase()} • Thời lượng: ${task.clickerDurationSeconds == 0 ? 'Liên tục (tự tắt bằng tay)' : '${task.clickerDurationSeconds}s'}',
+                  style: const TextStyle(fontSize: 11.5, fontWeight: FontWeight.w600, color: AppColors.primaryLight),
+                ),
+                if (task.actions.isNotEmpty) ...[
+                  const SizedBox(height: 4),
+                  Text(
+                    'Hành động: ${task.actions.map(_actionDisplayLabel).join(' • ')}',
+                    style: const TextStyle(fontSize: 11, color: AppColors.textBody),
+                  ),
+                ],
+                if (task.actions.contains('comment')) ...[
+                  const SizedBox(height: 4),
+                  Text(
+                    task.commentStyle == 'fixed'
+                        ? 'Bình luận: Xoay vòng câu mẫu cố định (0 token AI)'
+                        : 'Bình luận: AI đọc bài viết/video trực tiếp & bình luận tự nhiên theo ngữ cảnh',
+                    style: TextStyle(
+                      fontSize: 11,
+                      fontWeight: FontWeight.w600,
+                      color: task.commentStyle == 'fixed' ? AppColors.textMuted : AppColors.accent,
+                    ),
+                  ),
+                ],
+                if (task.clickerBroadcastAction != null && task.clickerBroadcastAction!.trim().isNotEmpty) ...[
+                  const SizedBox(height: 4),
+                  Text(
+                    'Broadcast Trigger: ${task.clickerBroadcastAction!.trim()}',
+                    style: const TextStyle(fontSize: 11, fontFamily: 'monospace', color: AppColors.accentCyan),
+                  ),
+                ],
+              ],
+            ),
+          ),
+        ],
 
         if (task.commentContent != null && task.commentContent!.isNotEmpty) ...[
           const SizedBox(height: 10),
@@ -2457,9 +3817,11 @@ class _CalendarScreenState extends State<CalendarScreen> {
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                const Text(
-                  'Nội dung bình luận:',
-                  style: TextStyle(fontSize: 11, fontWeight: FontWeight.bold, color: AppColors.textMuted),
+                Text(
+                  (task.commentStyle == 'ai_contextual' && (task.isSmartClicker || task.isChannelEngage))
+                      ? 'Gợi ý phong cách bình luận cho AI:'
+                      : 'Nội dung bình luận:',
+                  style: const TextStyle(fontSize: 11, fontWeight: FontWeight.bold, color: AppColors.textMuted),
                 ),
                 const SizedBox(height: 4),
                 Text(

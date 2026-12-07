@@ -5,6 +5,7 @@ import 'package:flutter/foundation.dart';
 import 'package:path/path.dart' as p;
 import 'package:archive/archive.dart';
 import 'package:dartssh2/dartssh2.dart';
+import '../../models/persona_profile_model.dart';
 import '../../models/server_model.dart';
 import 'adb_manager_service.dart';
 import 'browser_profile_service.dart';
@@ -12,6 +13,7 @@ import 'emulator_manager_service.dart';
 import 'ldplayer_adb_discovery.dart';
 import 'local_config_service.dart';
 import 'persona_service.dart';
+import 'smart_autoclicker_service.dart';
 
 export 'ldplayer_adb_discovery.dart'
     show VirtualDeviceKind, VirtualDeviceOption, LdPlayerAdbParser;
@@ -208,6 +210,12 @@ class Socks5ProxyService extends ChangeNotifier {
   final Set<String> _closingDeviceIps = {};
   final Set<String> _manuallyDetachedDeviceKeys = {};
   final Set<String> _manuallyDetachedBrowserKeys = {};
+  final Map<String, String> _activeClickerScenarios = {};
+
+  String? getActiveClickerScenarioForIp(String ip, {String? entryKey}) {
+    final trackKey = normalizeTrackKey(ip, entryKey: entryKey);
+    return _activeClickerScenarios[trackKey];
+  }
 
   /// Trả về tên hiển thị thân thiện của máy ảo / giả lập LDPlayer / thiết bị ADB
   String getVirtualDeviceDisplayLabel(String avdId) {
@@ -950,6 +958,7 @@ class Socks5ProxyService extends ChangeNotifier {
   }
 
   Future<void> _clearSessionDeviceFields(String sessionKey, Socks5Session session) async {
+    _activeClickerScenarios.remove(sessionKey);
     session.adbDeviceSerial = null;
     session.ldPlayerIndex = null;
     session.adbReversePort = null;
@@ -3372,6 +3381,8 @@ for root, _, files in os.walk(target_dir):
     String? startUrl,
     String? phoneNumber,
     bool autoSyncPhone = false,
+    PersonaProfile? personaProfile,
+    bool skipAutoClickerAutoStart = false,
   }) async {
     if (_closingDeviceIps.contains(trackKey) || _activeSessions[trackKey] != session) {
       return;
@@ -3440,25 +3451,98 @@ for root, _, files in os.walk(target_dir):
         stdoutEncoding: null,
         stderrEncoding: null,
       ).timeout(const Duration(seconds: 2));
-      if (startUrl != null && startUrl.trim().isNotEmpty) {
-        await Process.run(
-          adbBin,
-          [
-            '-s',
-            serial,
-            'shell',
-            'am',
-            'start',
-            '-a',
-            'android.intent.action.VIEW',
-            '-d',
-            startUrl.trim(),
-          ],
-          stdoutEncoding: null,
-          stderrEncoding: null,
-        ).timeout(const Duration(seconds: 3));
-      }
     } catch (_) {}
+
+    final resolvedProfile = personaProfile ?? PersonaService().getPersona(trackKey);
+    final shouldAutoStartClicker =
+        !skipAutoClickerAutoStart && (resolvedProfile?.autoRunSmartClicker ?? true);
+
+    if (shouldAutoStartClicker) {
+      // Quy tắc bắt buộc: khởi chạy & xác minh Smart-AutoClicker đã bật chạy TRƯỚC,
+      // chỉ sau khi Smart-AutoClicker xác nhận đang chạy nhận diện mới mở startUrl / ứng dụng nối tiếp!
+      unawaited(_autoStartSmartClickerForDevice(
+        adbBin: adbBin,
+        serial: serial,
+        trackKey: trackKey,
+        personaProfile: resolvedProfile,
+        startUrlOverride: startUrl,
+        skipAutoStartScenario: false,
+      ));
+    } else {
+      if (startUrl != null && startUrl.trim().isNotEmpty) {
+        try {
+          await Process.run(
+            adbBin,
+            [
+              '-s',
+              serial,
+              'shell',
+              'am',
+              'start',
+              '-a',
+              'android.intent.action.VIEW',
+              '-d',
+              startUrl.trim(),
+            ],
+            stdoutEncoding: null,
+            stderrEncoding: null,
+          ).timeout(const Duration(seconds: 3));
+        } catch (_) {}
+      }
+      if (!skipAutoClickerAutoStart) {
+        unawaited(_autoStartSmartClickerForDevice(
+          adbBin: adbBin,
+          serial: serial,
+          trackKey: trackKey,
+          personaProfile: resolvedProfile,
+          skipAutoStartScenario: false,
+        ));
+      }
+    }
+  }
+
+  /// Tự động cài đặt, cấp quyền và khởi chạy Smart-AutoClicker ngay sau khi AVD / LDPlayer / thiết bị ngoại vi khởi động xong.
+  Future<void> _autoStartSmartClickerForDevice({
+    required String adbBin,
+    required String serial,
+    required String trackKey,
+    PersonaProfile? personaProfile,
+    String? startUrlOverride,
+    bool skipAutoStartScenario = false,
+  }) async {
+    // Khi ScheduleProvider đang chủ động quản lý tác vụ trên thiết bị này (`skipAutoStartScenario == true`),
+    // tuyệt đối không chạy song song luồng provision/rebind Accessibility thứ 2 gây tranh chấp `remote_status.json` và ngắt MediaProjection!
+    if (_closingDeviceIps.contains(trackKey) || skipAutoStartScenario) return;
+    final profile = personaProfile ?? PersonaService().getPersona(trackKey);
+    final shouldStartScenario = profile?.autoRunSmartClicker ?? true;
+    final explicitStartUrl = startUrlOverride?.trim() ?? '';
+    final effectiveTargetAppOrUrl =
+        explicitStartUrl.isNotEmpty ? explicitStartUrl : profile?.clickerTargetAppOrUrl;
+
+    try {
+      final result = await SmartAutoClickerService().provisionAndAutoStartOnDevice(
+        serial: serial,
+        adbExeOverride: adbBin,
+        autoStartScenario: shouldStartScenario,
+        scenarioName: profile?.clickerScenarioName,
+        backupZipPath: profile?.clickerBackupPath,
+        targetAppOrUrl: effectiveTargetAppOrUrl,
+        hideMenu: profile?.clickerHideMenu ?? true,
+        personaKey: profile?.effectiveEntryKey ?? trackKey,
+        personaName: profile?.name,
+        onStatus: (msg) => debugPrint('[SmartAutoClicker][$trackKey] $msg'),
+      );
+      if (_closingDeviceIps.contains(trackKey)) return;
+      if (result.started && result.scenarioName != null && result.scenarioName!.isNotEmpty) {
+        _activeClickerScenarios[trackKey] = result.scenarioName!;
+        debugPrint('[SmartAutoClicker][$trackKey] Đã tự động chạy "${result.scenarioName}" trên $serial.');
+        notifyListeners();
+      } else if (result.error != null && result.error!.isNotEmpty) {
+        debugPrint('[SmartAutoClicker][$trackKey] ${result.error}');
+      }
+    } catch (e) {
+      debugPrint('[SmartAutoClicker][$trackKey] Lỗi auto-start: $e');
+    }
   }
 
   /// Khởi chạy hoặc gắn kết giả lập LDPlayer / thiết bị trong danh sách ADB của Android Studio.
@@ -3471,6 +3555,8 @@ for root, _, files in os.walk(target_dir):
     String? startUrl,
     String? phoneNumber,
     bool autoSyncPhone = false,
+    PersonaProfile? personaProfile,
+    bool skipAutoClickerAutoStart = false,
   }) async {
     final adbBin = await _findAdbExecutable();
     String? resolvedSerial;
@@ -3615,6 +3701,8 @@ for root, _, files in os.walk(target_dir):
               startUrl: startUrl,
               phoneNumber: phoneNumber,
               autoSyncPhone: autoSyncPhone,
+              personaProfile: personaProfile,
+              skipAutoClickerAutoStart: skipAutoClickerAutoStart,
             );
           } else {
             session.isDeviceBooting = false;
@@ -3720,6 +3808,8 @@ for root, _, files in os.walk(target_dir):
         startUrl: startUrl,
         phoneNumber: phoneNumber,
         autoSyncPhone: autoSyncPhone,
+        personaProfile: personaProfile,
+        skipAutoClickerAutoStart: skipAutoClickerAutoStart,
       );
     } else {
       unawaited(_configureExternalDevicePostBoot(
@@ -3730,6 +3820,8 @@ for root, _, files in os.walk(target_dir):
         startUrl: startUrl,
         phoneNumber: phoneNumber,
         autoSyncPhone: autoSyncPhone,
+        personaProfile: personaProfile,
+        skipAutoClickerAutoStart: skipAutoClickerAutoStart,
       ));
     }
 
@@ -3748,6 +3840,7 @@ for root, _, files in os.walk(target_dir):
     String deviceType = 'mobile',
     String? phoneNumber,
     bool autoSyncPhone = false,
+    bool skipAutoClickerAutoStart = false,
   }) async {
     final trackKey = normalizeTrackKey(ip, entryKey: entryKey);
     final cleanIp = extractCleanIp(trackKey);
@@ -3873,6 +3966,43 @@ for root, _, files in os.walk(target_dir):
         }
 
         notifyListeners();
+        unawaited(() async {
+          try {
+            final adbBin = await _findAdbExecutable();
+            final resolvedProfile = personaProfile ?? PersonaService().getPersona(trackKey);
+            final shouldAutoStartClicker =
+                !skipAutoClickerAutoStart && (resolvedProfile?.autoRunSmartClicker ?? true);
+            if (shouldAutoStartClicker) {
+              // Bật & xác minh Smart-AutoClicker trước rồi mới mở startUrl / app mục tiêu nối tiếp
+              await _autoStartSmartClickerForDevice(
+                adbBin: adbBin,
+                serial: addr,
+                trackKey: trackKey,
+                personaProfile: resolvedProfile,
+                startUrlOverride: startUrl,
+                skipAutoStartScenario: false,
+              );
+            } else {
+              if (startUrl != null && startUrl.trim().isNotEmpty) {
+                await Process.run(
+                  adbBin,
+                  ['-s', addr, 'shell', 'am', 'start', '-a', 'android.intent.action.VIEW', '-d', startUrl.trim()],
+                  stdoutEncoding: null,
+                  stderrEncoding: null,
+                ).timeout(const Duration(seconds: 3));
+              }
+              if (!skipAutoClickerAutoStart) {
+                await _autoStartSmartClickerForDevice(
+                  adbBin: adbBin,
+                  serial: addr,
+                  trackKey: trackKey,
+                  personaProfile: resolvedProfile,
+                  skipAutoStartScenario: false,
+                );
+              }
+            }
+          } catch (_) {}
+        }());
         return true;
       } catch (e) {
         throw Exception('Không thể kết nối thiết bị ngoại vi $addr: $e');
@@ -3889,6 +4019,8 @@ for root, _, files in os.walk(target_dir):
         startUrl: startUrl,
         phoneNumber: phoneNumber ?? personaProfile?.phoneNumber,
         autoSyncPhone: autoSyncPhone || (personaProfile?.autoSyncPhoneToDevice ?? false),
+        personaProfile: personaProfile,
+        skipAutoClickerAutoStart: skipAutoClickerAutoStart,
       );
     }
 
@@ -3936,6 +4068,7 @@ for root, _, files in os.walk(target_dir):
 
     // Cập nhật tên hiển thị của máy ảo (Title) theo Tên Nhân Vật trong file cấu hình AVD
     String personaTitle = ip;
+    bool ramSizeUpgraded = false;
     try {
       final cachedPersona = PersonaService().getPersona(ip);
       if (cachedPersona != null && cachedPersona.name.trim().isNotEmpty) {
@@ -3950,6 +4083,11 @@ for root, _, files in os.walk(target_dir):
       final avdConfigFile = File(p.join(avdsDir.path, '$actualAvd.avd', 'config.ini'));
       if (avdConfigFile.existsSync()) {
         var cfgContent = avdConfigFile.readAsStringSync();
+        final existingRamMatch = RegExp(r'hw\.ramSize\s*=\s*(\d+)').firstMatch(cfgContent);
+        final existingRamMb = int.tryParse(existingRamMatch?.group(1) ?? '') ?? 0;
+        if (existingRamMb > 0 && existingRamMb < 3072) {
+          ramSizeUpgraded = true;
+        }
         if (cfgContent.contains('avd.ini.displayname=')) {
           cfgContent = cfgContent.replaceAll(
             RegExp(r'avd\.ini\.displayname=.*'),
@@ -3959,11 +4097,11 @@ for root, _, files in os.walk(target_dir):
           cfgContent = 'avd.ini.displayname=$personaTitle\n$cfgContent';
         }
 
-        // Tối ưu hóa tối đa cấu hình thiết bị: Giảm CPU/RAM, tắt camera và toàn bộ cảm biến thừa (giữ lại âm thanh)
+        // Tối ưu hóa thiết bị: Cấp đủ 3GB RAM để Android 14-16 chạy mượt TikTok/Facebook cùng Smart-AutoClicker (tránh lowmemorykiller giết MediaProjection), tắt camera & cảm biến thừa
         final optimizations = {
           'hw.cpu.ncore': '2',
-          'hw.ramSize': '1536',
-          'vm.heapSize': '192',
+          'hw.ramSize': '3072',
+          'vm.heapSize': '384',
           'hw.camera.back': 'none',
           'hw.camera.front': 'none',
           'hw.accelerometer': 'no',
@@ -4052,12 +4190,15 @@ for root, _, files in os.walk(target_dir):
     }
     session.emulatorPort = consolePort;
 
-    // Kiểm tra xem AVD có snapshot lưu trạng thái trước đó không (để nạp lại ngay thay vì cold boot)
+    // Kiểm tra xem AVD có snapshot lưu trạng thái trước đó không (bỏ qua snapshot cũ nếu vừa nâng cấp RAM để tránh mismatch 1536MB vs 3072MB)
     final snapshotDir = Directory(p.join(avdsDir.path, '$actualAvd.avd', 'snapshots', 'default_boot'));
-    final hasSnapshot = snapshotDir.existsSync() && File(p.join(snapshotDir.path, 'ram.bin')).existsSync();
+    final hasSnapshot = !ramSizeUpgraded &&
+        snapshotDir.existsSync() &&
+        File(p.join(snapshotDir.path, 'ram.bin')).existsSync();
 
     final emulatorArgs = [
       '-avd', actualAvd,
+      '-memory', '3072',
       if (httpProxyPort != null) ...[
         '-http-proxy', 'http://127.0.0.1:$httpProxyPort',
       ],
@@ -4147,6 +4288,10 @@ for root, _, files in os.walk(target_dir):
         personaTitle: personaTitle,
         emulatorPid: proc.pid,
         proxyPort: httpProxyPort,
+        trackKey: trackKey,
+        startUrl: startUrl,
+        personaProfile: personaProfile,
+        skipAutoClickerAutoStart: skipAutoClickerAutoStart,
       );
 
       notifyListeners();
@@ -4169,6 +4314,7 @@ for root, _, files in os.walk(target_dir):
     String deviceType = 'mobile',
     String? phoneNumber,
     bool autoSyncPhone = false,
+    bool skipAutoClickerAutoStart = false,
   }) async {
     return launchPersonaDevice(
       server: server,
@@ -4180,13 +4326,24 @@ for root, _, files in os.walk(target_dir):
       deviceType: deviceType,
       phoneNumber: phoneNumber,
       autoSyncPhone: autoSyncPhone,
+      skipAutoClickerAutoStart: skipAutoClickerAutoStart,
     );
   }
 
   /// Tự động kiểm tra và đánh thức, mở khóa màn hình AVD tránh màn hình đen ngủ
   /// Tự động cấu hình global http_proxy trực tiếp qua ADB settings để tất cả ứng dụng Android (Chrome, WebView, App MXH) bắt buộc chạy qua proxy SOCKS5
   /// Nếu máy ảo vừa được tạo mới từ mẫu có sẵn (cờ .clean_needed), tự động gỡ sạch Facebook, TikTok để máy ảo trắng tinh nguyên bản
-  void _autoWakeAndUnlockAvd(int consolePort, {String? actualAvd, String? personaTitle, int? emulatorPid, int? proxyPort}) {
+  void _autoWakeAndUnlockAvd(
+    int consolePort, {
+    String? actualAvd,
+    String? personaTitle,
+    int? emulatorPid,
+    int? proxyPort,
+    String? trackKey,
+    String? startUrl,
+    PersonaProfile? personaProfile,
+    bool skipAutoClickerAutoStart = false,
+  }) {
     Future.microtask(() async {
       try {
         final adbBin = await _findAdbExecutable();
@@ -4279,6 +4436,42 @@ for root, _, files in os.walk(target_dir):
                 cleanFlagFile.deleteSync();
               } catch (_) {}
             } catch (_) {}
+          }
+        }
+
+        // 5. Quy tắc bắt buộc: khởi chạy & xác minh Smart-AutoClicker chạy ổn định TRƯỚC, rồi mới mở ứng dụng/URL nối tiếp
+        final effectiveTrackKey = trackKey ?? serial;
+        final resolvedProfile = personaProfile ?? PersonaService().getPersona(effectiveTrackKey);
+        final shouldAutoStartClicker =
+            !skipAutoClickerAutoStart && (resolvedProfile?.autoRunSmartClicker ?? true);
+        if (shouldAutoStartClicker) {
+          await _autoStartSmartClickerForDevice(
+            adbBin: adbBin,
+            serial: serial,
+            trackKey: effectiveTrackKey,
+            personaProfile: resolvedProfile,
+            startUrlOverride: startUrl,
+            skipAutoStartScenario: false,
+          );
+        } else {
+          if (!skipAutoClickerAutoStart && startUrl != null && startUrl.trim().isNotEmpty) {
+            try {
+              await Process.run(
+                adbBin,
+                ['-s', serial, 'shell', 'am', 'start', '-a', 'android.intent.action.VIEW', '-d', startUrl.trim()],
+                stdoutEncoding: null,
+                stderrEncoding: null,
+              ).timeout(const Duration(seconds: 3));
+            } catch (_) {}
+          }
+          if (!skipAutoClickerAutoStart) {
+            await _autoStartSmartClickerForDevice(
+              adbBin: adbBin,
+              serial: serial,
+              trackKey: effectiveTrackKey,
+              personaProfile: resolvedProfile,
+              skipAutoStartScenario: false,
+            );
           }
         }
       } catch (_) {}
@@ -4514,6 +4707,7 @@ for root, _, files in os.walk(target_dir):
 
     _closingDeviceIps.add(trackKey);
     _manuallyDetachedDeviceKeys.add(trackKey);
+    _activeClickerScenarios.remove(trackKey);
     notifyListeners();
 
     try {
@@ -4524,6 +4718,21 @@ for root, _, files in os.walk(target_dir):
       final isStillBooting = session?.isDeviceBooting ?? false;
       final personaProfile = PersonaService().getPersona(trackKey);
       final customAvdName = personaProfile?.avdName?.trim();
+
+      // Dừng gọn gàng Smart-AutoClicker đang chạy trên thiết bị trước khi đóng máy ảo
+      final stopSerial = remoteAddr ??
+          ((boundAdbSerial != null && boundAdbSerial.isNotEmpty)
+              ? boundAdbSerial
+              : (port != null ? 'emulator-$port' : null));
+      if (!isStillBooting && stopSerial != null && stopSerial.isNotEmpty) {
+        try {
+          final adbBin = await _findExistingAdbForDiscovery();
+          await SmartAutoClickerService().stopScenarioBestEffort(
+            serial: stopSerial,
+            adbExeOverride: adbBin,
+          );
+        } catch (_) {}
+      }
 
       if (remoteAddr != null) {
         try {

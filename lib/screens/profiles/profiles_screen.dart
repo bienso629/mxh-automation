@@ -6,11 +6,14 @@ import 'package:file_picker/file_picker.dart';
 import 'package:provider/provider.dart';
 import '../../core/services/persona_service.dart';
 import '../../core/services/browser_profile_service.dart';
+import '../../core/services/smart_autoclicker_service.dart';
+import '../../core/services/smart_scenario_builder_service.dart';
 import '../../core/services/socks5_proxy_service.dart';
 import '../../core/services/smspool_service.dart';
 import '../../core/services/windows_ldplayer_bridge_service.dart';
 import '../../core/theme/app_theme.dart';
 import '../../core/widgets/app_toast.dart';
+import '../../core/widgets/smart_autoclicker_device_dialog.dart';
 import '../../core/widgets/tadu_dialog.dart';
 import '../../models/persona_profile_model.dart';
 import '../../models/server_model.dart';
@@ -546,6 +549,10 @@ class _ProfilesScreenState extends State<ProfilesScreen> {
     bool isBackingUpPersonaAvd = false;
     bool isRestoringPersonaAvd = false;
     bool isDeletingPersonaAvd = false;
+    bool autoRunSmartClicker = persona.autoRunSmartClicker;
+    final clickerScenarioCtrl = TextEditingController(text: persona.clickerScenarioName ?? '');
+    final clickerTargetAppCtrl = TextEditingController(text: persona.clickerTargetAppOrUrl ?? '');
+    bool clickerHideMenu = persona.clickerHideMenu;
     bool isActivatingLdPlayer = false;
     bool isSaving = false;
 
@@ -1206,6 +1213,47 @@ class _ProfilesScreenState extends State<ProfilesScreen> {
                                             ),
                                           ),
                                         ),
+                                        const SizedBox(width: 6),
+                                        Tooltip(
+                                          message: 'Quản lý Người dẫn đường (cài APK, cấp quyền ADB, nạp & xem kịch bản)',
+                                          child: OutlinedButton.icon(
+                                            onPressed: isTestingDevice
+                                                ? null
+                                                : () async {
+                                                    final devAddr = externalDeviceCtrl.text.trim();
+                                                    if (devAddr.isEmpty) {
+                                                      AppToast.warning(dialogCtx, 'Vui lòng nhập địa chỉ thiết bị ngoại vi (IP:Port)');
+                                                      return;
+                                                    }
+                                                    try {
+                                                      await _socks5Service.connectRemoteDevice(devAddr);
+                                                    } catch (_) {}
+                                                    if (!dialogCtx.mounted) return;
+                                                    await showSmartAutoClickerDeviceDialog(
+                                                      dialogCtx,
+                                                      serial: devAddr,
+                                                      deviceLabel: '${persona.name} ($devAddr)',
+                                                      personaKey: persona.effectiveEntryKey,
+                                                      personaName: persona.name,
+                                                    );
+                                                  },
+                                            icon: buildNguoiDanDuongIcon(size: 15, borderRadius: 3.5),
+                                            label: const Text(
+                                              'Người dẫn đường',
+                                              style: TextStyle(fontSize: 11, fontWeight: FontWeight.bold, color: AppColors.textWhite),
+                                            ),
+                                            style: OutlinedButton.styleFrom(
+                                              backgroundColor: AppColors.cardBg,
+                                              foregroundColor: AppColors.textWhite,
+                                              side: const BorderSide(color: AppColors.borderLight),
+                                              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+                                              minimumSize: const Size(0, 36),
+                                              shape: RoundedRectangleBorder(
+                                                borderRadius: BorderRadius.circular(4),
+                                              ),
+                                            ),
+                                          ),
+                                        ),
                                       ],
                                     ),
                                   ] else ...[
@@ -1408,6 +1456,65 @@ class _ProfilesScreenState extends State<ProfilesScreen> {
                                                     Text(
                                                       isLoadingAvds ? 'Đang quét...' : 'Quét lại',
                                                       style: const TextStyle(fontSize: 11, color: AppColors.accentCyan, fontWeight: FontWeight.bold),
+                                                    ),
+                                                  ],
+                                                ),
+                                              ),
+                                            ),
+                                            InkWell(
+                                              onTap: () async {
+                                                String? serial = await _socks5Service.getRunningDeviceSerialForIp(
+                                                  persona.ip,
+                                                  entryKey: persona.effectiveEntryKey,
+                                                );
+                                                if ((serial == null || serial.isEmpty) &&
+                                                    LdPlayerAdbParser.isAdbConnectedId(selectedAvd)) {
+                                                  serial = LdPlayerAdbParser.parseAdbSerial(selectedAvd);
+                                                }
+                                                if (serial == null || serial.isEmpty) {
+                                                  final online = await SmartAutoClickerService().listOnlineAdbDevices();
+                                                  if (online.length == 1) {
+                                                    serial = online.first;
+                                                  }
+                                                }
+                                                if (!dialogCtx.mounted) return;
+                                                if (serial == null || serial.isEmpty) {
+                                                  AppToast.warning(
+                                                    dialogCtx,
+                                                    'Thiết bị AVD của nhân vật này chưa chạy trên ADB. Hãy bấm "Mở device" ở màn hình Profiles trước.',
+                                                  );
+                                                  return;
+                                                }
+                                                final chosen = await showSmartAutoClickerDeviceDialog(
+                                                  dialogCtx,
+                                                  serial: serial,
+                                                  deviceLabel: '${persona.name} ($serial)',
+                                                  personaKey: persona.effectiveEntryKey,
+                                                  personaName: persona.name,
+                                                  selectionMode: true,
+                                                );
+                                                if (chosen != null && dialogCtx.mounted) {
+                                                  setDialogState(() {
+                                                    clickerScenarioCtrl.text = chosen.name;
+                                                  });
+                                                }
+                                              },
+                                              borderRadius: BorderRadius.circular(4),
+                                              child: Container(
+                                                padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 3),
+                                                decoration: BoxDecoration(
+                                                  color: AppColors.primary.withValues(alpha: 0.12),
+                                                  borderRadius: BorderRadius.circular(4),
+                                                  border: Border.all(color: AppColors.primary.withValues(alpha: 0.4), width: 0.8),
+                                                ),
+                                                child: Row(
+                                                  mainAxisSize: MainAxisSize.min,
+                                                  children: [
+                                                    buildNguoiDanDuongIcon(size: 14, borderRadius: 3),
+                                                    const SizedBox(width: 4),
+                                                    const Text(
+                                                      'Người dẫn đường',
+                                                      style: TextStyle(fontSize: 11, color: AppColors.primaryLight, fontWeight: FontWeight.bold),
                                                     ),
                                                   ],
                                                 ),
@@ -2075,6 +2182,169 @@ class _ProfilesScreenState extends State<ProfilesScreen> {
                                       ],
                                     ),
                                   ],
+                                  const SizedBox(height: 12),
+                                  Container(
+                                    width: double.infinity,
+                                    padding: const EdgeInsets.all(10),
+                                    decoration: BoxDecoration(
+                                      color: AppColors.cardBg,
+                                      borderRadius: BorderRadius.circular(6),
+                                      border: Border.all(
+                                        color: autoRunSmartClicker
+                                            ? AppColors.primary.withValues(alpha: 0.45)
+                                            : AppColors.borderDark,
+                                      ),
+                                    ),
+                                    child: Column(
+                                      crossAxisAlignment: CrossAxisAlignment.start,
+                                      children: [
+                                        Row(
+                                          children: [
+                                            buildNguoiDanDuongIcon(size: 18, borderRadius: 4),
+                                            const SizedBox(width: 6),
+                                            const Expanded(
+                                              child: Text(
+                                                'Tự động chạy Người dẫn đường khi mở thiết bị',
+                                                style: TextStyle(
+                                                  fontSize: 11.5,
+                                                  fontWeight: FontWeight.bold,
+                                                  color: AppColors.textWhite,
+                                                ),
+                                              ),
+                                            ),
+                                            SizedBox(
+                                              height: 24,
+                                              child: Switch(
+                                                value: autoRunSmartClicker,
+                                                onChanged: (val) => setDialogState(() => autoRunSmartClicker = val),
+                                              ),
+                                            ),
+                                          ],
+                                        ),
+                                        const SizedBox(height: 3),
+                                        const Text(
+                                          'Khi bấm "Mở device", AI sẽ tự động học giao diện phần mềm (nếu máy chưa có kiến thức), biên dịch kịch bản Smart và tự chạy trên AVD này.',
+                                          style: TextStyle(fontSize: 10, color: AppColors.textDim),
+                                        ),
+                                        if (autoRunSmartClicker) ...[
+                                          const SizedBox(height: 10),
+                                          const Text(
+                                            'Chọn nhanh nền tảng (AI tự học và nạp kiến thức vào Người dẫn đường):',
+                                            style: TextStyle(fontSize: 11, fontWeight: FontWeight.w600, color: AppColors.textMuted),
+                                          ),
+                                          const SizedBox(height: 5),
+                                          Wrap(
+                                            spacing: 6,
+                                            runSpacing: 6,
+                                            children: [
+                                              for (final spec in SocialPlatformSpec.presets)
+                                                InkWell(
+                                                  onTap: () {
+                                                    setDialogState(() {
+                                                      clickerScenarioCtrl.text = spec.defaultScenarioName;
+                                                      if (spec.candidatePackages.isNotEmpty) {
+                                                        clickerTargetAppCtrl.text = spec.candidatePackages.first;
+                                                      }
+                                                    });
+                                                  },
+                                                  borderRadius: BorderRadius.circular(4),
+                                                  child: Container(
+                                                    padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+                                                    decoration: BoxDecoration(
+                                                      color: clickerScenarioCtrl.text.trim().toLowerCase() ==
+                                                              spec.defaultScenarioName.toLowerCase()
+                                                          ? AppColors.primary.withValues(alpha: 0.16)
+                                                          : AppColors.sidebarBg,
+                                                      borderRadius: BorderRadius.circular(4),
+                                                      border: Border.all(
+                                                        color: clickerScenarioCtrl.text.trim().toLowerCase() ==
+                                                                spec.defaultScenarioName.toLowerCase()
+                                                            ? AppColors.primaryLight
+                                                            : AppColors.borderDark,
+                                                      ),
+                                                    ),
+                                                    child: Text(
+                                                      spec.displayName,
+                                                      style: TextStyle(
+                                                        fontSize: 10.5,
+                                                        fontWeight: FontWeight.w600,
+                                                        color: clickerScenarioCtrl.text.trim().toLowerCase() ==
+                                                                spec.defaultScenarioName.toLowerCase()
+                                                            ? AppColors.primaryLight
+                                                            : AppColors.textBody,
+                                                      ),
+                                                    ),
+                                                  ),
+                                                ),
+                                            ],
+                                          ),
+                                          const SizedBox(height: 10),
+                                          const Text(
+                                            'Tên kịch bản tự chạy:',
+                                            style: TextStyle(fontSize: 11, fontWeight: FontWeight.w600, color: AppColors.textMuted),
+                                          ),
+                                          const SizedBox(height: 5),
+                                          SizedBox(
+                                            height: 36,
+                                            child: TextField(
+                                              controller: clickerScenarioCtrl,
+                                              style: const TextStyle(fontSize: 12, color: AppColors.textWhite),
+                                              decoration: const InputDecoration(
+                                                contentPadding: EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+                                                prefixIcon: Icon(Icons.play_lesson_outlined, size: 15, color: AppColors.textDim),
+                                                hintText: 'Mặc định: Facebook Smart Like',
+                                                hintStyle: TextStyle(fontSize: 11.5, color: AppColors.textDim),
+                                              ),
+                                            ),
+                                          ),
+                                          const SizedBox(height: 8),
+                                          const Text(
+                                            'App / URL mở sẵn trước khi chạy:',
+                                            style: TextStyle(fontSize: 11, fontWeight: FontWeight.w600, color: AppColors.textMuted),
+                                          ),
+                                          const SizedBox(height: 5),
+                                          SizedBox(
+                                            height: 36,
+                                            child: TextField(
+                                              controller: clickerTargetAppCtrl,
+                                              style: const TextStyle(fontSize: 12, fontFamily: 'monospace', color: AppColors.primaryLight),
+                                              decoration: const InputDecoration(
+                                                contentPadding: EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+                                                prefixIcon: Icon(Icons.open_in_new_rounded, size: 15, color: AppColors.textDim),
+                                                hintText: 'Mặc định: com.facebook.katana',
+                                                hintStyle: TextStyle(fontSize: 11.5, color: AppColors.textDim),
+                                              ),
+                                            ),
+                                          ),
+                                          const SizedBox(height: 8),
+                                          InkWell(
+                                            onTap: () => setDialogState(() => clickerHideMenu = !clickerHideMenu),
+                                            borderRadius: BorderRadius.circular(4),
+                                            child: Row(
+                                              children: [
+                                                SizedBox(
+                                                  width: 18,
+                                                  height: 18,
+                                                  child: Checkbox(
+                                                    value: clickerHideMenu,
+                                                    onChanged: (v) => setDialogState(() => clickerHideMenu = v ?? false),
+                                                    activeColor: AppColors.primary,
+                                                    checkColor: const Color(0xFF070B14),
+                                                    side: const BorderSide(color: AppColors.borderLight),
+                                                  ),
+                                                ),
+                                                const SizedBox(width: 8),
+                                                const Text(
+                                                  'Ẩn thanh menu nổi Người dẫn đường khi tự chạy',
+                                                  style: TextStyle(fontSize: 11, color: AppColors.textBody),
+                                                ),
+                                              ],
+                                            ),
+                                          ),
+                                        ],
+                                      ],
+                                    ),
+                                  ),
                                   ],
                                 ),
                               ),
@@ -2884,6 +3154,15 @@ class _ProfilesScreenState extends State<ProfilesScreen> {
                                     automationMacros: currentP.automationMacros,
                                     browserProfileId: selectedBrowserProfileId,
                                     browserProfileName: selectedBrowserProfileName,
+                                    autoRunSmartClicker: autoRunSmartClicker,
+                                    clickerScenarioName: clickerScenarioCtrl.text.trim().isNotEmpty
+                                        ? clickerScenarioCtrl.text.trim()
+                                        : null,
+                                    clickerBackupPath: currentP.clickerBackupPath,
+                                    clickerTargetAppOrUrl: clickerTargetAppCtrl.text.trim().isNotEmpty
+                                        ? clickerTargetAppCtrl.text.trim()
+                                        : null,
+                                    clickerHideMenu: clickerHideMenu,
                                   );
 
                                   setDialogState(() {
@@ -3592,6 +3871,34 @@ class _ProfilesScreenState extends State<ProfilesScreen> {
                                               Text(
                                                 'EXT',
                                                 style: TextStyle(fontSize: 9, color: Color(0xFF38BDF8), fontWeight: FontWeight.bold, height: 1.1),
+                                              ),
+                                            ],
+                                          ),
+                                        ),
+                                      ),
+                                    ],
+                                    if (socks5.getActiveClickerScenarioForIp(item.ip, entryKey: item.entryKey) != null) ...[
+                                      const SizedBox(width: 4),
+                                      Tooltip(
+                                        message:
+                                            'Người dẫn đường đang chạy: ${socks5.getActiveClickerScenarioForIp(item.ip, entryKey: item.entryKey)}',
+                                        child: Container(
+                                          height: 18,
+                                          padding: const EdgeInsets.symmetric(horizontal: 5),
+                                          alignment: Alignment.center,
+                                          decoration: BoxDecoration(
+                                            color: AppColors.primary.withValues(alpha: 0.16),
+                                            borderRadius: BorderRadius.circular(4),
+                                            border: Border.all(color: AppColors.primary.withValues(alpha: 0.45), width: 0.6),
+                                          ),
+                                          child: Row(
+                                            mainAxisSize: MainAxisSize.min,
+                                            children: [
+                                              buildNguoiDanDuongIcon(size: 12, borderRadius: 2.5),
+                                              const SizedBox(width: 3),
+                                              const Text(
+                                                'DẪN ĐƯỜNG',
+                                                style: TextStyle(fontSize: 8.5, color: AppColors.primaryLight, fontWeight: FontWeight.bold, height: 1.1),
                                               ),
                                             ],
                                           ),

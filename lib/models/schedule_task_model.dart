@@ -1,10 +1,22 @@
 class ScheduleTaskModel {
   final int? id;
   final String title;
-  final String taskType; // 'like' | 'comment' | 'livestream' | 'post'
+  final String taskType; // 'channel_engage' | 'like' | 'comment' | 'livestream' | 'post' | 'smart_clicker'
   final String executionMode; // 'browser' | 'device'
-  final String targetUrl;
+  final String targetUrl; // Có thể chứa 1 hoặc nhiều link kênh / tài khoản / bài viết (mỗi dòng 1 mục tiêu)
+  final String targetType; // 'channel' | 'post' | 'feed'
+  final List<String> actions; // Tổ hợp hành động: ['watch', 'like', 'comment', 'subscribe', 'share']
+  final int maxItems; // Số bài viết / video tương tác trên mỗi kênh hoặc bảng tin
+  final String selectionStrategy; // 'latest' | 'random' | 'uninteracted'
+  final String recurrenceRule; // 'once' | 'daily' | 'every_6h' | 'every_12h' | 'weekly'
+  final String commentStyle; // 'ai_contextual' | 'fixed'
   final String? commentContent;
+  final String? clickerScenarioName;
+  final String clickerScenarioType; // 'auto' | 'smart' | 'dumb'
+  final String? clickerBackupPath;
+  final int clickerDurationSeconds;
+  final String? clickerBroadcastAction;
+  final bool clickerHideMenu;
   final List<String> personaIps;
   final List<String> completedIps;
   final List<String> failedIps;
@@ -24,7 +36,19 @@ class ScheduleTaskModel {
     required this.taskType,
     this.executionMode = 'device',
     required this.targetUrl,
+    this.targetType = 'post',
+    this.actions = const [],
+    this.maxItems = 1,
+    this.selectionStrategy = 'latest',
+    this.recurrenceRule = 'once',
+    this.commentStyle = 'ai_contextual',
     this.commentContent,
+    this.clickerScenarioName,
+    this.clickerScenarioType = 'auto',
+    this.clickerBackupPath,
+    this.clickerDurationSeconds = 120,
+    this.clickerBroadcastAction,
+    this.clickerHideMenu = false,
     required this.personaIps,
     this.completedIps = const [],
     this.failedIps = const [],
@@ -38,6 +62,75 @@ class ScheduleTaskModel {
     this.completedAt,
     DateTime? createdAt,
   }) : createdAt = createdAt ?? DateTime.now();
+
+  bool get isSmartClicker => taskType == 'smart_clicker';
+  bool get isContinuousClicker => isSmartClicker && clickerDurationSeconds == 0;
+
+  bool get isChannelEngage =>
+      taskType == 'channel_engage' || targetType == 'channel' || targetType == 'feed';
+
+  bool get isRecurring => recurrenceRule != 'once';
+
+  /// Danh sách từng link kênh / tài khoản / bài viết (hỗ trợ nhập nhiều dòng).
+  List<String> get targetUrls => targetUrl
+      .split(RegExp(r'[\r\n]+'))
+      .map((s) => s.trim())
+      .where((s) => s.isNotEmpty)
+      .toList();
+
+  /// Danh sách hành động thực tế sẽ thực hiện (tương thích ngược với các tác vụ cũ chỉ chọn 1 `taskType`).
+  List<String> get effectiveActions {
+    if (actions.isNotEmpty) return actions;
+    switch (taskType) {
+      case 'channel_engage':
+        return const ['watch', 'like', 'comment'];
+      case 'like':
+        return const ['like'];
+      case 'comment':
+        return const ['comment'];
+      case 'livestream':
+        return commentContent != null && commentContent!.trim().isNotEmpty
+            ? const ['watch', 'comment']
+            : const ['watch'];
+      case 'post':
+        return const ['post'];
+      case 'smart_clicker':
+        return const ['smart_clicker'];
+      default:
+        return const ['like'];
+    }
+  }
+
+  String get recurrenceLabel => switch (recurrenceRule) {
+        'daily' => 'Hàng ngày',
+        'every_6h' => 'Mỗi 6 giờ',
+        'every_12h' => 'Mỗi 12 giờ',
+        'weekly' => 'Hàng tuần',
+        _ => 'Chạy 1 lần',
+      };
+
+  String get selectionStrategyLabel => switch (selectionStrategy) {
+        'random' => 'Chọn ngẫu nhiên',
+        'uninteracted' => 'Ưu tiên bài chưa tương tác',
+        _ => 'Bài/video mới nhất',
+      };
+
+  /// Tính thời điểm chạy kế tiếp nếu lịch trình có bật lặp lại.
+  DateTime? computeNextOccurrence(DateTime referenceNow) {
+    final Duration? step = switch (recurrenceRule) {
+      'every_6h' => const Duration(hours: 6),
+      'every_12h' => const Duration(hours: 12),
+      'daily' => const Duration(days: 1),
+      'weekly' => const Duration(days: 7),
+      _ => null,
+    };
+    if (step == null) return null;
+    var next = scheduledTime.add(step);
+    while (!next.isAfter(referenceNow)) {
+      next = next.add(step);
+    }
+    return next;
+  }
 
   /// Danh sách các nhân vật chưa hoàn thành (dùng cho cơ chế chạy tiếp / resume)
   List<String> get remainingIps {
@@ -62,7 +155,19 @@ class ScheduleTaskModel {
       'task_type': taskType,
       'execution_mode': executionMode,
       'target_url': targetUrl,
+      'target_type': targetType,
+      'actions': actions.join(','),
+      'max_items': maxItems,
+      'selection_strategy': selectionStrategy,
+      'recurrence_rule': recurrenceRule,
+      'comment_style': commentStyle,
       'comment_content': commentContent,
+      'clicker_scenario_name': clickerScenarioName,
+      'clicker_scenario_type': clickerScenarioType,
+      'clicker_backup_path': clickerBackupPath,
+      'clicker_duration_seconds': clickerDurationSeconds,
+      'clicker_broadcast_action': clickerBroadcastAction,
+      'clicker_hide_menu': clickerHideMenu ? 1 : 0,
       'persona_ips': personaIps.join(','),
       'completed_ips': completedIps.join(','),
       'failed_ips': failedIps.join(','),
@@ -81,6 +186,28 @@ class ScheduleTaskModel {
   factory ScheduleTaskModel.fromMap(Map<String, dynamic> map) {
     final parsedRetry = int.tryParse(map['retry_count']?.toString() ?? '') ?? 0;
     final parsedMax = int.tryParse(map['max_retries']?.toString() ?? '') ?? 3;
+    final parsedDuration = int.tryParse(map['clicker_duration_seconds']?.toString() ?? '') ?? 120;
+    final parsedMaxItems = int.tryParse(map['max_items']?.toString() ?? '') ?? 1;
+    final rawScenarioType = map['clicker_scenario_type']?.toString().trim().toLowerCase() ?? '';
+    final scenarioType = (rawScenarioType == 'smart' || rawScenarioType == 'dumb') ? rawScenarioType : 'auto';
+    final rawHideMenu = map['clicker_hide_menu'];
+    final hideMenu = rawHideMenu == 1 || rawHideMenu == true || rawHideMenu?.toString().toLowerCase() == 'true';
+
+    final rawTargetType = map['target_type']?.toString().trim().toLowerCase() ?? '';
+    final targetType = (rawTargetType == 'channel' || rawTargetType == 'feed' || rawTargetType == 'post')
+        ? rawTargetType
+        : ((map['task_type']?.toString() == 'channel_engage') ? 'channel' : 'post');
+
+    final rawStrategy = map['selection_strategy']?.toString().trim().toLowerCase() ?? '';
+    final strategy = (rawStrategy == 'random' || rawStrategy == 'uninteracted') ? rawStrategy : 'latest';
+
+    final rawRecurrence = map['recurrence_rule']?.toString().trim().toLowerCase() ?? '';
+    final recurrence = const {'daily', 'every_6h', 'every_12h', 'weekly'}.contains(rawRecurrence)
+        ? rawRecurrence
+        : 'once';
+
+    final rawCommentStyle = map['comment_style']?.toString().trim().toLowerCase() ?? '';
+    final commentStyle = rawCommentStyle == 'fixed' ? 'fixed' : 'ai_contextual';
 
     return ScheduleTaskModel(
       id: map['id'] as int?,
@@ -90,7 +217,19 @@ class ScheduleTaskModel {
           ? map['execution_mode']!.toString().trim()
           : 'device',
       targetUrl: map['target_url']?.toString() ?? '',
+      targetType: targetType,
+      actions: _parseCsvList(map['actions']),
+      maxItems: parsedMaxItems.clamp(1, 50),
+      selectionStrategy: strategy,
+      recurrenceRule: recurrence,
+      commentStyle: commentStyle,
       commentContent: map['comment_content']?.toString(),
+      clickerScenarioName: map['clicker_scenario_name']?.toString(),
+      clickerScenarioType: scenarioType,
+      clickerBackupPath: map['clicker_backup_path']?.toString(),
+      clickerDurationSeconds: parsedDuration < 0 ? 120 : parsedDuration,
+      clickerBroadcastAction: map['clicker_broadcast_action']?.toString(),
+      clickerHideMenu: hideMenu,
       personaIps: _parseCsvList(map['persona_ips']),
       completedIps: _parseCsvList(map['completed_ips']),
       failedIps: _parseCsvList(map['failed_ips']),
@@ -112,7 +251,22 @@ class ScheduleTaskModel {
     String? taskType,
     String? executionMode,
     String? targetUrl,
+    String? targetType,
+    List<String>? actions,
+    int? maxItems,
+    String? selectionStrategy,
+    String? recurrenceRule,
+    String? commentStyle,
     String? commentContent,
+    String? clickerScenarioName,
+    bool clearClickerScenarioName = false,
+    String? clickerScenarioType,
+    String? clickerBackupPath,
+    bool clearClickerBackupPath = false,
+    int? clickerDurationSeconds,
+    String? clickerBroadcastAction,
+    bool clearClickerBroadcastAction = false,
+    bool? clickerHideMenu,
     List<String>? personaIps,
     List<String>? completedIps,
     List<String>? failedIps,
@@ -135,7 +289,19 @@ class ScheduleTaskModel {
       taskType: taskType ?? this.taskType,
       executionMode: executionMode ?? this.executionMode,
       targetUrl: targetUrl ?? this.targetUrl,
+      targetType: targetType ?? this.targetType,
+      actions: actions ?? this.actions,
+      maxItems: maxItems ?? this.maxItems,
+      selectionStrategy: selectionStrategy ?? this.selectionStrategy,
+      recurrenceRule: recurrenceRule ?? this.recurrenceRule,
+      commentStyle: commentStyle ?? this.commentStyle,
       commentContent: commentContent ?? this.commentContent,
+      clickerScenarioName: clearClickerScenarioName ? null : (clickerScenarioName ?? this.clickerScenarioName),
+      clickerScenarioType: clickerScenarioType ?? this.clickerScenarioType,
+      clickerBackupPath: clearClickerBackupPath ? null : (clickerBackupPath ?? this.clickerBackupPath),
+      clickerDurationSeconds: clickerDurationSeconds ?? this.clickerDurationSeconds,
+      clickerBroadcastAction: clearClickerBroadcastAction ? null : (clickerBroadcastAction ?? this.clickerBroadcastAction),
+      clickerHideMenu: clickerHideMenu ?? this.clickerHideMenu,
       personaIps: personaIps ?? this.personaIps,
       completedIps: completedIps ?? this.completedIps,
       failedIps: failedIps ?? this.failedIps,

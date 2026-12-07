@@ -65,6 +65,7 @@ class LocalConfigService {
     'notify_smtp_user': '',
     'notify_smtp_pass': '',
     'notify_smtp_ssl': true,
+    'smart_autoclicker_apk_path': '',
     'servers': [],
     'removed_builtin_servers': [],
   };

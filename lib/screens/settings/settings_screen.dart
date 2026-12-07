@@ -4,6 +4,7 @@ import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 import '../../core/services/api_service.dart';
+import '../../core/services/app_update_service.dart';
 import '../../core/services/cli_scanner_service.dart';
 import '../../core/services/local_config_service.dart';
 import '../../core/services/native_ssh_service.dart';
@@ -14,6 +15,7 @@ import '../../core/services/windows_hypervisor_service.dart';
 import '../../core/services/windows_ldplayer_bridge_service.dart';
 import '../../core/theme/app_theme.dart';
 import '../../core/widgets/app_toast.dart';
+import '../../core/widgets/app_update_dialog.dart';
 import '../../core/widgets/model_picker_dialog.dart';
 import '../../core/widgets/tadu_dialog.dart';
 import '../../models/persona_profile_model.dart';
@@ -71,13 +73,84 @@ class _SettingsScreenState extends State<SettingsScreen> {
   bool _smtpSsl = true;
   bool _isTestingNotify = false;
 
+  // Kiểm tra phiên bản & Tự động cập nhật từ Google Drive
+  final AppUpdateService _updateService = AppUpdateService();
+  final TextEditingController _updateDriveUrlCtrl = TextEditingController(
+    text: AppUpdateService.defaultDriveFolderUrl,
+  );
+  bool _autoCheckUpdate = true;
+  bool _isCheckingUpdate = false;
+  AppUpdateCheckResult? _updateCheckResult;
+
   @override
   void initState() {
     super.initState();
     _loadGlobalConfig();
+    _loadUpdateConfig();
     _scanCliAgents();
     _refreshHypervisorState();
     _refreshLdPlayerBridgeStatus();
+  }
+
+  Future<void> _loadUpdateConfig() async {
+    final cfg = await _updateService.loadUpdateSettings();
+    if (!mounted) return;
+    setState(() {
+      _updateDriveUrlCtrl.text =
+          cfg[AppUpdateService.configKeyFolderUrl]?.toString() ?? AppUpdateService.defaultDriveFolderUrl;
+      _autoCheckUpdate = cfg[AppUpdateService.configKeyAutoCheck] == true;
+      _updateCheckResult = _updateService.lastCheckResult;
+    });
+  }
+
+  Future<void> _saveUpdateConfig({bool silent = false}) async {
+    final url = _updateDriveUrlCtrl.text.trim();
+    if (url.isNotEmpty && AppUpdateService.extractGoogleDriveFolderId(url) == null) {
+      if (!silent) {
+        AppToast.warning(context, 'Đường dẫn thư mục Google Drive không hợp lệ (phải chứa /folders/<ID> hoặc ID thư mục).');
+      }
+      return;
+    }
+    final ok = await _updateService.saveUpdateSettings(
+      driveFolderUrl: url.isNotEmpty ? url : AppUpdateService.defaultDriveFolderUrl,
+      autoCheckEnabled: _autoCheckUpdate,
+    );
+    if (!mounted || silent) return;
+    if (ok) {
+      AppToast.success(context, 'Đã lưu cấu hình cập nhật phần mềm!');
+    } else {
+      AppToast.error(context, 'Không thể lưu cấu hình cập nhật.');
+    }
+  }
+
+  Future<void> _checkForUpdatesFromSettings() async {
+    if (_isCheckingUpdate) return;
+    await _saveUpdateConfig(silent: true);
+    setState(() => _isCheckingUpdate = true);
+    try {
+      final res = await _updateService.checkForUpdate(
+        folderUrlOverride: _updateDriveUrlCtrl.text.trim(),
+      );
+      if (!mounted) return;
+      setState(() {
+        _updateCheckResult = res;
+        _isCheckingUpdate = false;
+      });
+      if (res.error != null && res.error!.isNotEmpty) {
+        AppToast.warning(context, res.error!);
+      } else if (res.hasUpdate) {
+        AppToast.success(context, 'Phát hiện phiên bản mới ${res.displayLatestVersion}!');
+        await showAppUpdateDialog(context, checkResult: res);
+      } else if (res.isEmptyFolder) {
+        AppToast.info(context, 'Thư mục Google Drive hiện chưa có tệp phát hành nào. Đang dùng ${res.displayCurrentVersion}.');
+      } else {
+        AppToast.success(context, 'Bạn đang sử dụng phiên bản mới nhất (${res.displayCurrentVersion}).');
+      }
+    } catch (e) {
+      if (!mounted) return;
+      setState(() => _isCheckingUpdate = false);
+      AppToast.error(context, 'Lỗi kiểm tra cập nhật: $e');
+    }
   }
 
   Future<void> _refreshLdPlayerBridgeStatus({bool forceRefresh = false}) async {
@@ -361,6 +434,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
     for (final c in [
       _maxTurnsCtrl, _maxNudgesCtrl, _cliAttemptsCtrl, _webhookUrlCtrl, _webhookSecretCtrl, _tgTokenCtrl,
       _tgChatCtrl, _emailToCtrl, _smtpHostCtrl, _smtpPortCtrl, _smtpUserCtrl, _smtpPassCtrl,
+      _updateDriveUrlCtrl,
     ]) {
       c.dispose();
     }
@@ -1955,6 +2029,10 @@ class _SettingsScreenState extends State<SettingsScreen> {
 
                   // GROUP 6: COMPLETION GUARD & FAILURE NOTIFICATIONS
                   _buildNotificationSettingsCard(),
+                  const SizedBox(height: 24),
+
+                  // GROUP 7: APP VERSION & AUTO UPDATE (GOOGLE DRIVE)
+                  _buildAppUpdateSettingsCard(),
                 ],
               ),
             ),
@@ -2022,6 +2100,153 @@ class _SettingsScreenState extends State<SettingsScreen> {
     } finally {
       if (mounted) setState(() => _isTestingNotify = false);
     }
+  }
+
+  Widget _buildAppUpdateSettingsCard() {
+    final res = _updateCheckResult ?? _updateService.lastCheckResult;
+    final hasUpdate = res?.hasUpdate == true;
+
+    String statusText = 'Chưa kiểm tra trong phiên này.';
+    Color statusColor = AppColors.textMuted;
+    if (res != null) {
+      if (res.error != null && res.error!.isNotEmpty) {
+        statusText = res.error!;
+        statusColor = AppColors.warning;
+      } else if (res.hasUpdate) {
+        statusText =
+            'Có bản mới ${res.displayLatestVersion} (${res.assetFileName ?? 'gói cài đặt sẵn sàng'}).';
+        statusColor = AppColors.accent;
+      } else if (res.isEmptyFolder) {
+        statusText = 'Thư mục Google Drive hiện chưa có tệp phát hành. Đang chạy ${res.displayCurrentVersion}.';
+        statusColor = AppColors.textMuted;
+      } else {
+        statusText = 'Đang chạy phiên bản mới nhất (${res.displayCurrentVersion}).';
+        statusColor = AppColors.accentCyan;
+      }
+    }
+
+    return Container(
+      width: double.infinity,
+      padding: const EdgeInsets.all(18),
+      decoration: BoxDecoration(
+        color: AppColors.cardBg,
+        borderRadius: BorderRadius.circular(8),
+        border: Border.all(
+          color: hasUpdate ? AppColors.accent.withValues(alpha: 0.55) : AppColors.borderDark,
+        ),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              const Icon(Icons.system_update_alt_rounded, size: 18, color: AppColors.primaryLight),
+              const SizedBox(width: 8),
+              const Expanded(
+                child: Text(
+                  '7. Kiểm Tra Phiên Bản & Tự Động Cập Nhật (Google Drive)',
+                  style: TextStyle(fontSize: 13, fontWeight: FontWeight.bold, color: AppColors.textWhite),
+                ),
+              ),
+              Container(
+                padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+                decoration: BoxDecoration(
+                  color: AppColors.primary.withValues(alpha: 0.16),
+                  borderRadius: BorderRadius.circular(4),
+                  border: Border.all(color: AppColors.primary.withValues(alpha: 0.4)),
+                ),
+                child: Text(
+                  'v${AppUpdateService.currentVersion} (build ${AppUpdateService.currentBuildNumber})',
+                  style: const TextStyle(
+                    fontFamily: 'monospace',
+                    fontSize: 11,
+                    fontWeight: FontWeight.bold,
+                    color: AppColors.primaryLight,
+                  ),
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 8),
+          Text(
+            statusText,
+            style: TextStyle(fontSize: 11.5, color: statusColor, fontWeight: FontWeight.w500),
+          ),
+          const SizedBox(height: 12),
+          const Text(
+            'Đường dẫn thư mục Google Drive công khai chứa bản build (hỗ trợ cả version.json lẫn tên tệp chứa số phiên bản):',
+            style: TextStyle(fontSize: 11, color: AppColors.textDim),
+          ),
+          const SizedBox(height: 6),
+          TextField(
+            controller: _updateDriveUrlCtrl,
+            style: const TextStyle(fontFamily: 'monospace', fontSize: 12, color: AppColors.textWhite),
+            decoration: const InputDecoration(
+              hintText: AppUpdateService.defaultDriveFolderUrl,
+              isDense: true,
+              prefixIcon: Icon(Icons.cloud_download_outlined, size: 16, color: AppColors.accentCyan),
+            ),
+          ),
+          const SizedBox(height: 10),
+          Row(
+            children: [
+              Switch(
+                value: _autoCheckUpdate,
+                onChanged: (v) {
+                  setState(() => _autoCheckUpdate = v);
+                  _saveUpdateConfig(silent: true);
+                },
+              ),
+              const SizedBox(width: 6),
+              const Expanded(
+                child: Text(
+                  'Tự động kiểm tra bản cập nhật mới mỗi khi khởi động ứng dụng',
+                  style: TextStyle(fontSize: 12, color: AppColors.textBody),
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 12),
+          Wrap(
+            spacing: 10,
+            runSpacing: 8,
+            children: [
+              ElevatedButton.icon(
+                onPressed: _isCheckingUpdate ? null : _checkForUpdatesFromSettings,
+                icon: _isCheckingUpdate
+                    ? const SizedBox(
+                        width: 14,
+                        height: 14,
+                        child: CircularProgressIndicator(strokeWidth: 2, color: Color(0xFF070B14)),
+                      )
+                    : const Icon(Icons.refresh_rounded, size: 16),
+                label: Text(_isCheckingUpdate ? 'Đang kiểm tra...' : 'Kiểm tra phiên bản ngay'),
+              ),
+              if (hasUpdate && res != null)
+                ElevatedButton.icon(
+                  style: ElevatedButton.styleFrom(
+                    backgroundColor: AppColors.accent,
+                    foregroundColor: const Color(0xFF070B14),
+                  ),
+                  onPressed: () => showAppUpdateDialog(context, checkResult: res),
+                  icon: const Icon(Icons.download_rounded, size: 16),
+                  label: Text('Cập nhật lên ${res.displayLatestVersion}'),
+                ),
+              OutlinedButton.icon(
+                onPressed: () => _saveUpdateConfig(),
+                icon: const Icon(Icons.save_outlined, size: 15),
+                label: const Text('Lưu cấu hình'),
+              ),
+              OutlinedButton.icon(
+                onPressed: () => _updateService.openDriveFolderInBrowser(_updateDriveUrlCtrl.text.trim()),
+                icon: const Icon(Icons.open_in_new_rounded, size: 15),
+                label: const Text('Mở thư mục Drive'),
+              ),
+            ],
+          ),
+        ],
+      ),
+    );
   }
 
   Widget _notifyField(String label, TextEditingController ctrl, {String? hint, bool obscure = false, TextInputType? keyboard}) {

@@ -2,7 +2,9 @@
 ; Dành cho ứng dụng Diễn viên MXH (agent_mxh_auto)
 
 #define MyAppName "Diễn viên MXH"
-#define MyAppVersion "1.0.0"
+#ifndef MyAppVersion
+  #define MyAppVersion "1.3.0"
+#endif
 #define MyAppPublisher "Tadu Cloud Team"
 #define MyAppURL "https://tadu.vn"
 #define MyAppExeName "agent_mxh_auto.exe"
@@ -22,8 +24,10 @@ DefaultDirName={autopf}\{#MyAppName}
 ChangesAssociations=yes
 DisableProgramGroupPage=yes
 OutputDir=..\dist-flutter
-OutputBaseFilename=MXH-Tu-Dong-Setup-x64
+OutputBaseFilename=MXH-Tu-Dong-Setup-x64-{#MyAppVersion}
 SetupIconFile=..\windows\runner\resources\app_icon.ico
+CloseApplications=force
+RestartApplications=no
 Compression=lzma2/ultra64
 SolidCompression=yes
 WizardStyle=modern
@@ -46,3 +50,4 @@ Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Tasks: de
 
 [Run]
 Filename: "{app}\{#MyAppExeName}"; Description: "{cm:LaunchProgram,{#StringChange(MyAppName, '&', '&&')}}"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\{#MyAppExeName}"; Flags: nowait skipifnotsilent

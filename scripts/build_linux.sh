@@ -11,15 +11,30 @@ echo "========================================================"
 
 cd "$APP_DIR"
 
-if [ ! -f "$APP_DIR/build/linux/x64/release/bundle/agent_mxh_auto" ]; then
-    echo "[1/4] Dang bien dich Flutter Linux Release (Obfuscated)..."
-    flutter build linux --release --obfuscate --split-debug-info=build/symbols/linux
+# Tự động đọc phiên bản và build number từ pubspec.yaml (vd: version: 1.3.0+3)
+PUBSPEC_VER_LINE="$(grep -E '^version:' "$APP_DIR/pubspec.yaml" | head -n 1 | awk '{print $2}' | tr -d '\r')"
+APP_VERSION="${PUBSPEC_VER_LINE%%+*}"
+if [[ "$PUBSPEC_VER_LINE" == *"+"* ]]; then
+    APP_BUILD_NUMBER="${PUBSPEC_VER_LINE##*+}"
 else
-    echo "[1/4] Da co san ban bien dich Flutter Linux Release."
+    APP_BUILD_NUMBER="1"
+fi
+if [ -z "$APP_VERSION" ]; then
+    APP_VERSION="1.3.0"
+fi
+echo "Phien ban dong goi: v${APP_VERSION} (build ${APP_BUILD_NUMBER})"
+
+if [ "${FORCE_REBUILD:-0}" = "1" ] || [ ! -f "$APP_DIR/build/linux/x64/release/bundle/agent_mxh_auto" ]; then
+    echo "[1/5] Dang bien dich Flutter Linux Release (Obfuscated, v${APP_VERSION}+${APP_BUILD_NUMBER})..."
+    flutter build linux --release --obfuscate --split-debug-info=build/symbols/linux \
+        --dart-define=APP_VERSION="$APP_VERSION" \
+        --dart-define=APP_BUILD_NUMBER="$APP_BUILD_NUMBER"
+else
+    echo "[1/5] Da co san ban bien dich Flutter Linux Release (dat FORCE_REBUILD=1 de build lai)."
 fi
 
-echo "[2/4] Chuan bi cau truc goi cai dat .deb..."
-PKG_NAME="mxh-tu-dong_1.0.0_amd64"
+echo "[2/5] Chuan bi cau truc goi cai dat .deb..."
+PKG_NAME="mxh-tu-dong_${APP_VERSION}_amd64"
 PKG_DIR="$DIST_DIR/$PKG_NAME"
 
 rm -rf "$PKG_DIR"
@@ -122,7 +137,10 @@ chmod 755 "$PKG_DIR/DEBIAN/postinst"
 cat << 'POSTRM_EOF' > "$PKG_DIR/DEBIAN/postrm"
 #!/bin/bash
 set -e
-rm -rf /opt/mxh-tu-dong
+# Chi xoa /opt/mxh-tu-dong khi go bo hoan toan (remove/purge), TUYET DOI KHONG xoa khi upgrade!
+if [ "$1" = "remove" ] || [ "$1" = "purge" ]; then
+    rm -rf /opt/mxh-tu-dong
+fi
 if which gtk-update-icon-cache >/dev/null 2>&1; then
     gtk-update-icon-cache -f -t /usr/share/icons/hicolor 2>/dev/null || true
 fi
@@ -134,9 +152,9 @@ POSTRM_EOF
 chmod 755 "$PKG_DIR/DEBIAN/postrm"
 
 # Debian Control file
-cat << 'CONTROL_EOF' > "$PKG_DIR/DEBIAN/control"
+cat << CONTROL_EOF > "$PKG_DIR/DEBIAN/control"
 Package: mxh-tu-dong
-Version: 1.0.0
+Version: ${APP_VERSION}
 Section: utils
 Priority: optional
 Architecture: amd64
@@ -146,22 +164,25 @@ Description: Phan mem AI quan ly MXH tu dong
  Ung dung Flutter Desktop quan ly MXH tu dong tren Ubuntu va Debian Linux.
 CONTROL_EOF
 
-echo "[3/4] Dong goi file cai dat .deb..."
+echo "[3/5] Dong goi file cai dat .deb va goi Portable .tar.gz..."
 mkdir -p "$DIST_DIR"
-dpkg-deb --build "$PKG_DIR" "$DIST_DIR/mxh-tu-dong_1.0.0_amd64.deb"
+DEB_OUTPUT="$DIST_DIR/mxh-tu-dong_${APP_VERSION}_amd64.deb"
+TAR_OUTPUT="$DIST_DIR/mxh-tu-dong_${APP_VERSION}_linux_x64.tar.gz"
+dpkg-deb --build "$PKG_DIR" "$DEB_OUTPUT"
 rm -rf "$PKG_DIR"
+tar -czf "$TAR_OUTPUT" -C "$APP_DIR/build/linux/x64/release/bundle" .
 
-echo "[4/4] Tao script cai dat tu dong ho tro don dep ban cu (install.sh)..."
-cat << 'INSTALL_SH_EOF' > "$DIST_DIR/install.sh"
-#!/bin/bash
-set -e
+echo "[4/5] Tao script cai dat tu dong ho tro don dep ban cu (install.sh)..."
+{
+    printf '#!/bin/bash\nset -e\nAPP_VERSION="%s"\n' "$APP_VERSION"
+    cat << 'INSTALL_SH_EOF'
 
 echo "=========================================================="
 echo "    CAI DAT UNG DUNG MXH TU DONG CHO UBUNTU / DEBIAN     "
 echo "=========================================================="
 
 CURRENT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-DEB_FILE="$CURRENT_DIR/mxh-tu-dong_1.0.0_amd64.deb"
+DEB_FILE="$CURRENT_DIR/mxh-tu-dong_${APP_VERSION}_amd64.deb"
 
 if [ ! -f "$DEB_FILE" ]; then
     echo "Loi: Khong tim thay file $DEB_FILE"
@@ -244,10 +265,23 @@ echo " - Duong dan thuc thi: /usr/bin/mxh-tu-dong"
 echo " - Hoac mo truc tiep tu Menu Ung dung: 'Diễn viên MXH'"
 echo "=========================================================="
 INSTALL_SH_EOF
+} > "$DIST_DIR/install.sh"
 chmod +x "$DIST_DIR/install.sh"
 
 echo "========================================================"
-echo " HOAN TAT DONG GOI CHO UBUNTU!"
-echo " File cai dat .deb: $DIST_DIR/mxh-tu-dong_1.0.0_amd64.deb"
-echo " File script cai:   $DIST_DIR/install.sh"
+echo "[5/5] Cap nhat manifest tu dong cap nhat (version.json)..."
+python3 "$SCRIPT_DIR/generate_version_manifest.py" --app-dir "$APP_DIR" --dist-dir "$DIST_DIR"
+
+if [ -n "${GDRIVE_REFRESH_TOKEN:-}" ] || [ -n "${GDRIVE_SERVICE_ACCOUNT_JSON:-}" ] || [ -n "${GOOGLE_DRIVE_SERVICE_ACCOUNT_JSON:-}" ] || [ -f "$APP_DIR/config/gdrive_service_account.json" ] || [ -f "$APP_DIR/config/gdrive_token.json" ]; then
+    echo "Dang tu dong tai ban build len Google Drive..."
+    python3 "$SCRIPT_DIR/upload_to_drive.py" --app-dir "$APP_DIR" --dist-dir "$DIST_DIR"
+fi
+
+echo "========================================================"
+echo " HOAN TAT DONG GOI CHO UBUNTU (v${APP_VERSION}+${APP_BUILD_NUMBER})!"
+echo " File cai dat .deb:      $DEB_OUTPUT"
+echo " File Portable .tar.gz:  $TAR_OUTPUT"
+echo " File manifest cap nhat: $DIST_DIR/version.json"
+echo " File script cai:        $DIST_DIR/install.sh"
+echo " Hay tai cac tep tren len thu muc Google Drive phat hanh."
 echo "========================================================"

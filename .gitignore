@@ -60,11 +60,13 @@ app.*.map.json
 *.csr
 *.certSigningRequest
 *.p12
+config/gdrive_*.json
 docs/
 dist-flutter/
 dist-macos/
 dist/
 uploads/
+Smart-AutoClicker/
 
 # Dev tool AST cache
 *knowledge-cache/

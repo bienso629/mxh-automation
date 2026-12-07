@@ -41,8 +41,13 @@ jobs:
       - name: Build Flutter Windows Application (Obfuscated Release)
         shell: pwsh
         run: |
+          $m = Select-String -Path 'pubspec.yaml' -Pattern '^\s*version:\s*([0-9]+\.[0-9]+\.[0-9]+)(?:\+([0-9]+))?' | Select-Object -First 1
+          $appVer = if ($m) { $m.Matches[0].Groups[1].Value } else { '1.3.0' }
+          $appBuild = if ($m -and $m.Matches[0].Groups[2].Value) { $m.Matches[0].Groups[2].Value } else { '3' }
+          echo "APP_VERSION=$appVer" >> $env:GITHUB_ENV
+          echo "APP_BUILD_NUMBER=$appBuild" >> $env:GITHUB_ENV
           if (Test-Path "build\symbols\windows") { Remove-Item -Recurse -Force "build\symbols\windows" }
-          flutter build windows --release --obfuscate --split-debug-info=build/symbols/windows
+          flutter build windows --release --obfuscate --split-debug-info=build/symbols/windows --dart-define=APP_VERSION=$appVer --dart-define=APP_BUILD_NUMBER=$appBuild
           # Xóa các tệp debug .pdb nếu có trong thư mục Release để không đóng gói vào bộ cài .exe
           Get-ChildItem -Path "build\windows\x64\runner\Release" -Filter "*.pdb" -Recurse -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue
 
@@ -101,37 +106,44 @@ jobs:
           Write-Host "Verified bundled Visual C++ Runtime DLLs in ${releaseDir}:"
           Get-ChildItem -Path $releaseDir -Filter "*140*.dll" | Select-Object Name, Length | Format-Table -AutoSize
 
-      - name: Compile Inno Setup Installer
+      - name: Package Portable ZIP, Compile Inno Setup Installer & Generate version.json
         shell: pwsh
         run: |
           $distDir = "dist-flutter"
           if (!(Test-Path $distDir)) { New-Item -ItemType Directory -Path $distDir -Force }
-
-          $isccCandidates = @(
-            (Get-Command iscc.exe -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source),
-            "C:\ProgramData\chocolatey\bin\iscc.exe",
-            "C:\Program Files (x86)\Inno Setup 6\ISCC.exe",
-            "C:\Program Files\Inno Setup 6\ISCC.exe"
-          )
-          $iscc = $isccCandidates | Where-Object { $_ -and (Test-Path $_) } | Select-Object -First 1
-
-          if ($iscc) {
-            Write-Host "Compiling setup installer with: $iscc"
-            & "$iscc" "scripts\installer_windows.iss"
-            if ($LASTEXITCODE -ne 0) {
-              throw "Inno Setup compilation failed with exit code $LASTEXITCODE"
-            }
-            Write-Host "Setup installer created at dist-flutter\MXH-Tu-Dong-Setup-x64.exe"
-          } else {
-            throw "Inno Setup compiler (ISCC.exe) not found! Cannot build setup exe."
+          $ver = $env:APP_VERSION
+          $buildNum = [int]$env:APP_BUILD_NUMBER
+          Compress-Archive -Path "build\windows\x64\runner\Release\*" -DestinationPath "$distDir\MXH-Tu-Dong-Portable-Windows-x64-$ver.zip" -Force
+          & "scripts\compile_installer.ps1" -AppVersion $ver -BuildNumber $buildNum
+          $exePath = "$distDir\MXH-Tu-Dong-Setup-x64-$ver.exe"
+          if (!(Test-Path $exePath)) {
+            throw "Expected Windows setup installer not found at $exePath"
           }
+
+      - name: Upload Windows Release to Google Drive (if configured)
+        shell: pwsh
+        env:
+          GDRIVE_FOLDER_ID: ${{ secrets.GDRIVE_FOLDER_ID || '1-q0TufuSBqKLPPz8vj8kfHrXSjB8_Sng' }}
+          GDRIVE_CLIENT_ID: ${{ secrets.GDRIVE_CLIENT_ID }}
+          GDRIVE_CLIENT_SECRET: ${{ secrets.GDRIVE_CLIENT_SECRET }}
+          GDRIVE_REFRESH_TOKEN: ${{ secrets.GDRIVE_REFRESH_TOKEN }}
+          GDRIVE_SERVICE_ACCOUNT_JSON: ${{ secrets.GDRIVE_SERVICE_ACCOUNT_JSON || secrets.GOOGLE_DRIVE_SERVICE_ACCOUNT_JSON }}
+        run: |
+          if ([string]::IsNullOrWhiteSpace($env:GDRIVE_REFRESH_TOKEN) -and [string]::IsNullOrWhiteSpace($env:GDRIVE_SERVICE_ACCOUNT_JSON)) {
+            Write-Host "::warning::Chưa cấu hình Google Drive Secrets (GDRIVE_CLIENT_ID + GDRIVE_CLIENT_SECRET + GDRIVE_REFRESH_TOKEN hoặc GDRIVE_SERVICE_ACCOUNT_JSON). Bỏ qua bước đẩy lên Drive."
+            exit 0
+          }
+          python -m pip install --quiet google-api-python-client google-auth
+          python scripts/upload_to_drive.py
 
       - name: Upload Artifacts
         uses: actions/upload-artifact@v4
         with:
           name: MXH-Tu-Dong-Windows-Installer
           path: |
-            dist-flutter/MXH-Tu-Dong-Setup-x64.exe
+            dist-flutter/MXH-Tu-Dong-Setup-x64-*.exe
+            dist-flutter/MXH-Tu-Dong-Portable-Windows-x64-*.zip
+            dist-flutter/version.json
           retention-days: 14
 
       - name: Publish Windows Installer to GitHub Releases
@@ -140,7 +152,7 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          $exePath = "dist-flutter/MXH-Tu-Dong-Setup-x64.exe"
+          $exePath = "dist-flutter/MXH-Tu-Dong-Setup-x64-$($env:APP_VERSION).exe"
           if (!(Test-Path $exePath)) {
             Write-Host "Installer not found at $exePath"
             exit 0

@@ -1,7 +1,9 @@
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
+import '../../core/services/app_update_service.dart';
 import '../../core/theme/app_theme.dart';
 import '../../core/widgets/app_toast.dart';
+import '../../core/widgets/app_update_dialog.dart';
 import '../../core/widgets/tadu_dialog.dart';
 import '../../providers/auth_provider.dart';
 import '../../providers/chat_provider.dart';
@@ -30,7 +32,44 @@ class _MainNavigationScreenState extends State<MainNavigationScreen> {
       context.read<ServerProvider>().loadServers();
       context.read<ChatProvider>().loadSessions();
       context.read<ScheduleProvider>().loadTasks();
+      _checkAppUpdateInBackground();
     });
+  }
+
+  Future<void> _checkAppUpdateInBackground() async {
+    await Future.delayed(const Duration(seconds: 3));
+    if (!mounted) return;
+    try {
+      final updateService = AppUpdateService();
+      final cfg = await updateService.loadUpdateSettings();
+      if (cfg[AppUpdateService.configKeyAutoCheck] != true) return;
+      final skipped = cfg[AppUpdateService.configKeySkippedVersion]?.toString().trim() ?? '';
+      final res = await updateService.checkForUpdate();
+      if (!mounted) return;
+      if (res.hasUpdate &&
+          (res.mandatory || res.latestVersion == null || res.latestVersion != skipped)) {
+        await showAppUpdateDialog(context, checkResult: res);
+      }
+    } catch (_) {}
+  }
+
+  Future<void> _manualCheckAppUpdate() async {
+    final updateService = AppUpdateService();
+    if (updateService.isChecking) return;
+    AppToast.info(context, 'Đang kiểm tra phiên bản mới trên Google Drive...');
+    final res = await updateService.checkForUpdate();
+    if (!mounted) return;
+    if (res.error != null && res.error!.isNotEmpty) {
+      AppToast.warning(context, res.error!);
+      return;
+    }
+    if (res.hasUpdate) {
+      await showAppUpdateDialog(context, checkResult: res);
+    } else if (res.isEmptyFolder) {
+      AppToast.info(context, 'Đang dùng ${res.displayCurrentVersion}. Thư mục Google Drive hiện chưa có gói phát hành mới.');
+    } else {
+      AppToast.success(context, 'Bạn đang dùng phiên bản mới nhất (${res.displayCurrentVersion}).');
+    }
   }
 
   final List<Widget> _screens = const [
@@ -468,25 +507,73 @@ class _MainNavigationScreenState extends State<MainNavigationScreen> {
                   ),
                 ),
 
-                // 1.5 Footer
-                Container(
-                  padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
-                  decoration: const BoxDecoration(
-                    border: Border(top: BorderSide(color: AppColors.borderDark, width: 1)),
-                  ),
-                  child: const Row(
-                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                    children: [
-                      Row(
-                        children: [
-                          Icon(Icons.shield_rounded, size: 14, color: AppColors.accent),
-                          SizedBox(width: 6),
-                          Text('Diễn viên MXH', style: TextStyle(fontSize: 11, color: AppColors.textDim)),
-                        ],
+                // 1.5 Footer + Phiên bản & Kiểm tra cập nhật nhanh
+                AnimatedBuilder(
+                  animation: AppUpdateService(),
+                  builder: (context, _) {
+                    final updater = AppUpdateService();
+                    final hasUpdate = updater.hasPendingUpdate;
+                    return InkWell(
+                      onTap: _manualCheckAppUpdate,
+                      child: Container(
+                        padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
+                        decoration: const BoxDecoration(
+                          border: Border(top: BorderSide(color: AppColors.borderDark, width: 1)),
+                        ),
+                        child: Row(
+                          mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                          children: [
+                            const Row(
+                              children: [
+                                Icon(Icons.shield_rounded, size: 14, color: AppColors.accent),
+                                SizedBox(width: 6),
+                                Text('Diễn viên MXH', style: TextStyle(fontSize: 11, color: AppColors.textDim)),
+                              ],
+                            ),
+                            Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                if (updater.isChecking)
+                                  const SizedBox(
+                                    width: 10,
+                                    height: 10,
+                                    child: CircularProgressIndicator(strokeWidth: 1.5, color: AppColors.primaryLight),
+                                  )
+                                else if (hasUpdate)
+                                  Container(
+                                    padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 1.5),
+                                    margin: const EdgeInsets.only(right: 5),
+                                    decoration: BoxDecoration(
+                                      color: AppColors.accent.withValues(alpha: 0.18),
+                                      borderRadius: BorderRadius.circular(3),
+                                      border: Border.all(color: AppColors.accent.withValues(alpha: 0.6), width: 0.7),
+                                    ),
+                                    child: const Text(
+                                      'MỚI',
+                                      style: TextStyle(fontSize: 8.5, fontWeight: FontWeight.bold, color: AppColors.accent),
+                                    ),
+                                  ),
+                                Tooltip(
+                                  message: hasUpdate
+                                      ? 'Có bản mới ${updater.lastCheckResult?.displayLatestVersion} — bấm để cập nhật'
+                                      : 'Bấm để kiểm tra phiên bản mới',
+                                  child: Text(
+                                    'v${AppUpdateService.currentVersion}',
+                                    style: TextStyle(
+                                      fontFamily: 'monospace',
+                                      fontSize: 10,
+                                      fontWeight: hasUpdate ? FontWeight.bold : FontWeight.normal,
+                                      color: hasUpdate ? AppColors.primaryLight : AppColors.textDim,
+                                    ),
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ],
+                        ),
                       ),
-                      Text('v1.3.0', style: TextStyle(fontFamily: 'monospace', fontSize: 10, color: AppColors.textDim)),
-                    ],
-                  ),
+                    );
+                  },
                 ),
               ],
             ),

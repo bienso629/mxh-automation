@@ -1,0 +1,3059 @@
+import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
+import 'package:path/path.dart' as p;
+import '../../models/clicker_knowledge_model.dart';
+import 'adb_manager_service.dart';
+import 'database_service.dart';
+import 'local_config_service.dart';
+import 'smart_live_comment_service.dart';
+import 'smart_scenario_builder_service.dart';
+
+typedef AdbCommandRunner = Future<ProcessResult> Function(
+  String executable,
+  List<String> arguments,
+);
+
+class SmartAutoClickerScenario {
+  final int id;
+  final String name;
+  final String type; // 'smart' | 'dumb'
+  final int itemCount;
+
+  const SmartAutoClickerScenario({
+    required this.id,
+    required this.name,
+    required this.type,
+    this.itemCount = 0,
+  });
+
+  bool get isSmart => type == 'smart';
+
+  factory SmartAutoClickerScenario.fromJson(Map<String, dynamic> json) {
+    final type = (json['type']?.toString().trim().toLowerCase() ?? 'smart');
+    final rawId = json['id'];
+    final id = rawId is num ? rawId.toInt() : (int.tryParse(rawId?.toString() ?? '') ?? -1);
+    final rawCount = json['eventCount'] ?? json['actionCount'] ?? 0;
+    final count = rawCount is num ? rawCount.toInt() : (int.tryParse(rawCount?.toString() ?? '') ?? 0);
+    return SmartAutoClickerScenario(
+      id: id,
+      name: json['name']?.toString() ?? '',
+      type: type == 'dumb' ? 'dumb' : 'smart',
+      itemCount: count,
+    );
+  }
+
+  Map<String, dynamic> toJson() => {
+        'id': id,
+        'name': name,
+        'type': type,
+        'itemCount': itemCount,
+      };
+}
+
+class SmartAutoClickerStatus {
+  final bool ok;
+  final String requestId;
+  final String action;
+  final String lastAction;
+  final int timestampMs;
+  final String packageName;
+  final bool accessibilityReady;
+  final bool overlayPermissionGranted;
+  final bool scenarioLoaded;
+  final bool isDetecting;
+  final String? detectionState;
+  final int? activeScenarioId;
+  final String? activeScenarioName;
+  final String? activeScenarioType;
+  final int plannedDurationSeconds;
+  final int remainingSeconds;
+  final String? error;
+  final int successCount;
+  final int failureCount;
+  final bool compatWarning;
+  final List<SmartAutoClickerScenario> scenarios;
+
+  const SmartAutoClickerStatus({
+    required this.ok,
+    required this.requestId,
+    required this.action,
+    required this.lastAction,
+    required this.timestampMs,
+    required this.packageName,
+    required this.accessibilityReady,
+    required this.overlayPermissionGranted,
+    required this.scenarioLoaded,
+    required this.isDetecting,
+    this.detectionState,
+    this.activeScenarioId,
+    this.activeScenarioName,
+    this.activeScenarioType,
+    this.plannedDurationSeconds = 0,
+    this.remainingSeconds = 0,
+    this.error,
+    this.successCount = 0,
+    this.failureCount = 0,
+    this.compatWarning = false,
+    this.scenarios = const [],
+  });
+
+  static int _asInt(dynamic v, [int fallback = 0]) {
+    if (v is num) return v.toInt();
+    return int.tryParse(v?.toString() ?? '') ?? fallback;
+  }
+
+  static int? _asNullableInt(dynamic v) {
+    if (v == null) return null;
+    if (v is num) return v.toInt();
+    return int.tryParse(v.toString());
+  }
+
+  factory SmartAutoClickerStatus.fromJson(Map<String, dynamic> json) {
+    final rawScenarios = json['scenarios'];
+    final parsedScenarios = <SmartAutoClickerScenario>[];
+    if (rawScenarios is List) {
+      for (final item in rawScenarios) {
+        if (item is Map) {
+          parsedScenarios.add(
+            SmartAutoClickerScenario.fromJson(Map<String, dynamic>.from(item)),
+          );
+        }
+      }
+    }
+
+    final rawError = json['error'];
+    final errorStr = (rawError == null || rawError.toString().trim().isEmpty || rawError.toString() == 'null')
+        ? null
+        : rawError.toString().trim();
+
+    return SmartAutoClickerStatus(
+      ok: json['ok'] == true,
+      requestId: json['requestId']?.toString() ?? '',
+      action: json['action']?.toString() ?? '',
+      lastAction: json['lastAction']?.toString() ?? '',
+      timestampMs: _asInt(json['timestampMs']),
+      packageName: json['packageName']?.toString() ?? '',
+      accessibilityReady: json['accessibilityReady'] == true,
+      overlayPermissionGranted: json['overlayPermissionGranted'] == true,
+      scenarioLoaded: json['scenarioLoaded'] == true,
+      isDetecting: json['isDetecting'] == true,
+      detectionState: json['detectionState']?.toString(),
+      activeScenarioId: _asNullableInt(json['activeScenarioId']),
+      activeScenarioName: json['activeScenarioName']?.toString(),
+      activeScenarioType: json['activeScenarioType']?.toString(),
+      plannedDurationSeconds: _asInt(json['plannedDurationSeconds']),
+      remainingSeconds: _asInt(json['remainingSeconds']),
+      error: errorStr,
+      successCount: _asInt(json['successCount']),
+      failureCount: _asInt(json['failureCount']),
+      compatWarning: json['compatWarning'] == true,
+      scenarios: parsedScenarios,
+    );
+  }
+}
+
+class SmartAutoClickerRunResult {
+  final bool completed;
+  final bool cancelled;
+  final String? evidence;
+  final String? failureReason;
+  final SmartAutoClickerStatus? lastStatus;
+
+  const SmartAutoClickerRunResult({
+    required this.completed,
+    this.cancelled = false,
+    this.evidence,
+    this.failureReason,
+    this.lastStatus,
+  });
+}
+
+class SmartAutoClickerDeviceReport {
+  final bool installed;
+  final bool hasRemoteBridge;
+  final String? packageName;
+  final bool accessibilityReady;
+  final bool overlayGranted;
+  final List<SmartAutoClickerScenario> scenarios;
+  final String? error;
+
+  const SmartAutoClickerDeviceReport({
+    required this.installed,
+    required this.hasRemoteBridge,
+    this.packageName,
+    this.accessibilityReady = false,
+    this.overlayGranted = false,
+    this.scenarios = const [],
+    this.error,
+  });
+}
+
+class SmartAutoClickerAutoStartResult {
+  final bool provisioned;
+  final bool started;
+  final String? packageName;
+  final String? scenarioName;
+  final String? error;
+
+  const SmartAutoClickerAutoStartResult({
+    required this.provisioned,
+    required this.started,
+    this.packageName,
+    this.scenarioName,
+    this.error,
+  });
+}
+
+/// Cầu nối ADB điều khiển từ xa ứng dụng Smart-AutoClicker trên thiết bị Android / máy ảo AVD / LDPlayer.
+class SmartAutoClickerService {
+  static const String displayAppName = 'Người dẫn đường';
+  static const String appIconAssetPath = 'assets/nguoi_dan_duong_icon.png';
+  /// versionCode tối thiểu của bản APK đã đổi thương hiệu "Người dẫn đường" + icon mới + DUMP_UI_TREE.
+  static const int minBrandedUniversalVersionCode = 1050000;
+
+  static const String releasePackageName = 'com.buzbuz.smartautoclicker';
+  static const String debugPackageName = 'com.buzbuz.smartautoclicker.debug';
+
+  static const String remoteReceiverClass = 'com.buzbuz.smartautoclicker.remote.RemoteControlReceiver';
+  static const String remoteLauncherClass = 'com.buzbuz.smartautoclicker.remote.RemoteControlLauncherActivity';
+  static const String accessibilityServiceClass = 'com.buzbuz.smartautoclicker.SmartAutoClickerService';
+
+  static const String actionListScenarios = 'com.buzbuz.smartautoclicker.remote.LIST_SCENARIOS';
+  static const String actionGetStatus = 'com.buzbuz.smartautoclicker.remote.GET_STATUS';
+  static const String actionImportBackup = 'com.buzbuz.smartautoclicker.remote.IMPORT_BACKUP';
+  static const String actionStartScenario = 'com.buzbuz.smartautoclicker.remote.START_SCENARIO';
+  static const String actionStopScenario = 'com.buzbuz.smartautoclicker.remote.STOP_SCENARIO';
+  static const String actionPauseScenario = 'com.buzbuz.smartautoclicker.remote.PAUSE_SCENARIO';
+  static const String actionResumeScenario = 'com.buzbuz.smartautoclicker.remote.RESUME_SCENARIO';
+  static const String actionDumpUiTree = 'com.buzbuz.smartautoclicker.remote.DUMP_UI_TREE';
+  static const String actionSetFocusedText = 'com.buzbuz.smartautoclicker.remote.SET_FOCUSED_TEXT';
+
+  static const String statusFileName = 'remote_status.json';
+  static const String uiDumpFileName = 'remote_ui_dump.xml';
+
+  final AdbManagerService _adbManager;
+  final LocalConfigService _configService;
+  final AdbCommandRunner _runCommand;
+  int _reqSeq = 0;
+
+  SmartAutoClickerService({
+    AdbManagerService? adbManager,
+    LocalConfigService? configService,
+    AdbCommandRunner? commandRunner,
+  })  : _adbManager = adbManager ?? AdbManagerService(),
+        _configService = configService ?? LocalConfigService(),
+        _runCommand = commandRunner ?? _defaultCommandRunner;
+
+  static Future<ProcessResult> _defaultCommandRunner(String executable, List<String> arguments) {
+    return Process.run(executable, arguments, runInShell: false);
+  }
+
+  /// Bọc giá trị chuỗi an toàn cho `/system/bin/sh` bên trong `adb shell` (chống tách tham số khi tên kịch bản có dấu cách).
+  static String shellQuote(String value) {
+    if (value.isEmpty) return "''";
+    if (RegExp(r'^[a-zA-Z0-9._/:=-]+$').hasMatch(value)) {
+      return value;
+    }
+    return "'${value.replaceAll("'", "'\\''")}'";
+  }
+
+  Future<String> resolveAdbExecutable() => _adbManager.resolveAdbPath();
+
+  /// Trả về danh sách các thiết bị Android đang ở trạng thái `device` qua ADB.
+  Future<List<String>> listOnlineAdbDevices({String? adbExeOverride}) async {
+    final adbExe = (adbExeOverride != null && adbExeOverride.trim().isNotEmpty)
+        ? adbExeOverride.trim()
+        : await _adbManager.resolveAdbPath();
+    final res = await _runCommand(adbExe, ['devices']);
+    if (res.exitCode != 0) return const [];
+    final serials = <String>[];
+    for (final line in res.stdout.toString().split(RegExp(r'\r?\n'))) {
+      final trimmed = line.trim();
+      if (trimmed.isEmpty || trimmed.startsWith('List of devices')) continue;
+      final parts = trimmed.split(RegExp(r'\s+'));
+      if (parts.length >= 2 && parts[1] == 'device') {
+        serials.add(parts[0]);
+      }
+    }
+    return serials;
+  }
+
+  String _nextRequestId() {
+    _reqSeq++;
+    return 'mxh_${DateTime.now().millisecondsSinceEpoch}_$_reqSeq';
+  }
+
+  String remoteFilesDirForPackage(String packageName) => '/sdcard/Android/data/$packageName/files';
+
+  String remoteStatusFilePathForPackage(String packageName) =>
+      '${remoteFilesDirForPackage(packageName)}/$statusFileName';
+
+  String remoteUiDumpFilePathForPackage(String packageName) =>
+      '${remoteFilesDirForPackage(packageName)}/$uiDumpFileName';
+
+  /// Tìm tệp APK Smart-AutoClicker fDroid khả dụng trên máy tính (ưu tiên cấu hình -> thư mục dự án / cạnh file thực thi).
+  Future<String?> resolveApkPath({String? explicitPath}) async {
+    final candidates = <String>[];
+
+    if (explicitPath != null && explicitPath.trim().isNotEmpty) {
+      candidates.add(explicitPath.trim());
+    }
+
+    try {
+      final cfg = await _configService.loadConfig();
+      final configured = cfg['smart_autoclicker_apk_path']?.toString().trim() ?? '';
+      if (configured.isNotEmpty) {
+        candidates.add(configured);
+      }
+    } catch (_) {}
+
+    final baseDirs = <String>{
+      Directory.current.path,
+      p.dirname(Platform.resolvedExecutable),
+      p.normalize(p.join(p.dirname(Platform.resolvedExecutable), '..')),
+      p.normalize(p.join(p.dirname(Platform.resolvedExecutable), '..', '..')),
+    };
+
+    const relPaths = [
+      'assets/apk/smartautoclicker-fDroid-universal.apk',
+      'Smart-AutoClicker/smartautoclicker/build/outputs/apk/fDroid/release/smartautoclicker-fDroid-universal-release.apk',
+      'Smart-AutoClicker/smartautoclicker/build/outputs/apk/fDroid/release/smartautoclicker-fDroid-universal-release-unsigned.apk',
+      'Smart-AutoClicker/smartautoclicker/build/outputs/apk/fDroid/debug/smartautoclicker-fDroid-universal-debug.apk',
+    ];
+
+    for (final base in baseDirs) {
+      for (final rel in relPaths) {
+        candidates.add(p.join(base, rel));
+      }
+    }
+
+    for (final candidate in candidates) {
+      if (candidate.isNotEmpty && File(candidate).existsSync()) {
+        return candidate;
+      }
+    }
+    return null;
+  }
+
+  /// Tìm tệp kịch bản mẫu Smart mặc định (`assets/clicker_scenarios/fb_smart_like.zip`) nếu có trên máy.
+  String? resolveDefaultScenarioZipPath() {
+    final baseDirs = <String>{
+      Directory.current.path,
+      p.dirname(Platform.resolvedExecutable),
+      p.normalize(p.join(p.dirname(Platform.resolvedExecutable), '..')),
+      p.normalize(p.join(p.dirname(Platform.resolvedExecutable), '..', '..')),
+    };
+    const relPaths = [
+      'assets/clicker_scenarios/fb_smart_like.zip',
+      'data/flutter_assets/assets/clicker_scenarios/fb_smart_like.zip',
+    ];
+    for (final base in baseDirs) {
+      for (final rel in relPaths) {
+        final full = p.join(base, rel);
+        if (File(full).existsSync()) return full;
+      }
+    }
+    return null;
+  }
+
+  /// Liệt kê toàn bộ package Smart-AutoClicker đang cài trên thiết bị theo thứ tự ưu tiên.
+  Future<List<String>> listInstalledPackages({
+    required String adbExe,
+    required String serial,
+    String? preferPackage,
+  }) async {
+    final res = await _runCommand(adbExe, [
+      '-s',
+      serial,
+      'shell',
+      'pm',
+      'list',
+      'packages',
+      'com.buzbuz.smartautoclicker',
+    ]);
+    if (res.exitCode != 0) return const [];
+
+    final packages = res.stdout
+        .toString()
+        .split(RegExp(r'\r?\n'))
+        .map((line) => line.replaceFirst('package:', '').trim())
+        .where((pkg) => pkg.isNotEmpty)
+        .toSet();
+
+    if (packages.isEmpty) return const [];
+
+    final ordered = <String>[];
+    void addIfPresent(String? pkg) {
+      if (pkg != null && packages.contains(pkg) && !ordered.contains(pkg)) {
+        ordered.add(pkg);
+      }
+    }
+
+    addIfPresent(preferPackage);
+    addIfPresent(releasePackageName);
+    addIfPresent(debugPackageName);
+    for (final pName in packages) {
+      addIfPresent(pName);
+    }
+    return ordered;
+  }
+
+  /// Tự động phát hiện package Smart-AutoClicker đã cài trên thiết bị (ưu tiên bản có sẵn ADB Remote Bridge).
+  Future<String?> detectInstalledPackage({
+    required String adbExe,
+    required String serial,
+    String? preferPackage,
+  }) async {
+    final ordered = await listInstalledPackages(
+      adbExe: adbExe,
+      serial: serial,
+      preferPackage: preferPackage,
+    );
+    if (ordered.isEmpty) return null;
+    if (ordered.length == 1) return ordered.first;
+
+    // Nếu cài đồng thời bản cũ (không có bridge) và bản mới (có bridge), luôn ưu tiên bản có Remote Bridge
+    for (final pkg in ordered) {
+      final hasBridge = await hasRemoteBridgeInstalled(
+        adbExe: adbExe,
+        serial: serial,
+        packageName: pkg,
+      );
+      if (hasBridge) return pkg;
+    }
+    return ordered.first;
+  }
+
+  /// Kiểm tra xem bản Smart-AutoClicker đang cài có chứa ADB Remote Control Bridge hay chưa.
+  /// Lưu ý: `dumpsys package` chỉ in Resolver Table cho các thành phần có `<intent-filter>`
+  /// nên sẽ luôn thấy `RemoteControlReceiver` cùng các action `com.buzbuz.smartautoclicker.remote.*`,
+  /// còn `RemoteControlLauncherActivity` (exported không có intent-filter) không hiển thị trong `dumpsys`.
+  Future<bool> hasRemoteBridgeInstalled({
+    required String adbExe,
+    required String serial,
+    required String packageName,
+  }) async {
+    final res = await _runCommand(adbExe, [
+      '-s',
+      serial,
+      'shell',
+      'dumpsys',
+      'package',
+      packageName,
+    ]);
+    if (res.exitCode != 0) return false;
+    final out = res.stdout.toString();
+    return out.contains('RemoteControlReceiver') || out.contains(actionListScenarios);
+  }
+
+  /// Kiểm tra xem bản Smart-AutoClicker đang cài có hỗ trợ cầu nối đọc cây UI & gõ UTF-8 native
+  /// (`DUMP_UI_TREE` / `SET_FOCUSED_TEXT` không làm ngắt AccessibilityService) hay chưa.
+  Future<bool> hasUiTreeBridgeInstalled({
+    required String adbExe,
+    required String serial,
+    required String packageName,
+  }) async {
+    final res = await _runCommand(adbExe, [
+      '-s',
+      serial,
+      'shell',
+      'dumpsys',
+      'package',
+      packageName,
+    ]);
+    if (res.exitCode != 0) return false;
+    final out = res.stdout.toString();
+    return out.contains(actionDumpUiTree);
+  }
+
+  /// Đọc `versionCode` hiện tại của gói đã cài trên thiết bị từ `dumpsys package` (trả `null` nếu không đọc được).
+  Future<int?> readInstalledVersionCode({
+    required String adbExe,
+    required String serial,
+    required String packageName,
+  }) async {
+    final res = await _runCommand(adbExe, [
+      '-s',
+      serial,
+      'shell',
+      'dumpsys',
+      'package',
+      packageName,
+    ]);
+    if (res.exitCode != 0) return null;
+    final match = RegExp(r'versionCode=(\d+)').firstMatch(res.stdout.toString());
+    if (match == null) return null;
+    return int.tryParse(match.group(1)!);
+  }
+
+  /// Đảm bảo thiết bị đã cài bản Người dẫn đường (Smart-AutoClicker) có Remote Bridge và thương hiệu mới nhất.
+  Future<String> ensureInstalled({
+    required String adbExe,
+    required String serial,
+    String? apkPathOverride,
+    bool requireUiTreeBridge = false,
+    void Function(String status)? onStatus,
+  }) async {
+    final existingPkg = await detectInstalledPackage(adbExe: adbExe, serial: serial);
+    if (existingPkg != null) {
+      final hasBridge = await hasRemoteBridgeInstalled(
+        adbExe: adbExe,
+        serial: serial,
+        packageName: existingPkg,
+      );
+      if (hasBridge) {
+        final installedVer = await readInstalledVersionCode(
+          adbExe: adbExe,
+          serial: serial,
+          packageName: existingPkg,
+        );
+        final needsBrandUpgrade =
+            installedVer != null && installedVer > 0 && installedVer < minBrandedUniversalVersionCode;
+
+        bool needsUiBridgeUpgrade = false;
+        if (requireUiTreeBridge) {
+          final hasUiBridge = await hasUiTreeBridgeInstalled(
+            adbExe: adbExe,
+            serial: serial,
+            packageName: existingPkg,
+          );
+          needsUiBridgeUpgrade = !hasUiBridge;
+        }
+
+        if (!needsBrandUpgrade && !needsUiBridgeUpgrade) {
+          return existingPkg;
+        }
+
+        // Nếu trên máy có bản APK mới hơn -> tự nâng cấp gọn gàng mà vẫn giữ nguyên kịch bản
+        final newerApk = await resolveApkPath(explicitPath: apkPathOverride);
+        if (newerApk == null) {
+          return existingPkg;
+        }
+        onStatus?.call(
+          needsBrandUpgrade
+              ? 'Đang cập nhật ứng dụng $displayAppName (${p.basename(newerApk)}) với tên và biểu tượng mới...'
+              : 'Đang nâng cấp $displayAppName (${p.basename(newerApk)}) hỗ trợ đọc UI & bình luận AI không ngắt phiên...',
+        );
+      } else {
+        onStatus?.call('Phát hiện bản $displayAppName cũ chưa có Remote Bridge, đang nâng cấp APK...');
+      }
+    }
+
+    final apkPath = await resolveApkPath(explicitPath: apkPathOverride);
+    if (apkPath == null) {
+      if (existingPkg != null) {
+        throw Exception(
+          'Thiết bị đã cài $existingPkg nhưng chưa có Remote Bridge và không tìm thấy tệp APK bản mới trên máy tính.',
+        );
+      }
+      throw Exception(
+        'Chưa cài $displayAppName trên thiết bị $serial và không tìm thấy tệp APK (hãy build hoặc chọn đường dẫn APK fDroid).',
+      );
+    }
+
+    onStatus?.call('Đang cài đặt $displayAppName (${p.basename(apkPath)}) lên $serial...');
+    final installRes = await _runCommand(adbExe, [
+      '-s',
+      serial,
+      'install',
+      '-r',
+      '-g',
+      apkPath,
+    ]);
+    final installOut = '${installRes.stdout}\n${installRes.stderr}'.trim();
+    if (installRes.exitCode != 0 || installOut.contains('Failure')) {
+      throw Exception('Cài đặt $displayAppName APK thất bại trên $serial: $installOut');
+    }
+
+    final preferPkg = apkPath.toLowerCase().contains('debug') ? debugPackageName : releasePackageName;
+    final installedPkg = await detectInstalledPackage(
+      adbExe: adbExe,
+      serial: serial,
+      preferPackage: preferPkg,
+    );
+    if (installedPkg == null) {
+      throw Exception('Đã chạy adb install nhưng không tìm thấy package $displayAppName trên $serial.');
+    }
+    return installedPkg;
+  }
+
+  /// Hợp nhất danh sách `enabled_accessibility_services` mà không xóa các dịch vụ đang bật khác.
+  static String mergeAccessibilityServices(String currentRaw, String serviceComponent) {
+    final cleaned = currentRaw.trim();
+    final parts = <String>[];
+    if (cleaned.isNotEmpty && cleaned.toLowerCase() != 'null') {
+      for (final item in cleaned.split(':')) {
+        final trimmed = item.trim();
+        if (trimmed.isNotEmpty && !parts.contains(trimmed)) {
+          parts.add(trimmed);
+        }
+      }
+    }
+    if (!parts.contains(serviceComponent)) {
+      parts.add(serviceComponent);
+    }
+    return parts.join(':');
+  }
+
+  /// Loại bỏ một component Accessibility khỏi chuỗi `enabled_accessibility_services` mà vẫn giữ nguyên các dịch vụ khác.
+  static String removeAccessibilityService(String existingRaw, String serviceComponent) {
+    final parts = <String>[];
+    final cleaned = existingRaw.trim();
+    if (cleaned.isNotEmpty && cleaned.toLowerCase() != 'null') {
+      for (final item in cleaned.split(':')) {
+        final trimmed = item.trim();
+        if (trimmed.isNotEmpty && trimmed != serviceComponent && !parts.contains(trimmed)) {
+          parts.add(trimmed);
+        }
+      }
+    }
+    return parts.join(':');
+  }
+
+  /// Tự động cấp toàn bộ quyền cần thiết cho Smart-AutoClicker qua ADB (Overlay, MediaProjection, Restricted Settings, Notification, Accessibility, Doze whitelist).
+  Future<void> grantAllPermissions({
+    required String adbExe,
+    required String serial,
+    required String packageName,
+    void Function(String status)? onStatus,
+  }) async {
+    onStatus?.call('Đang tự động cấp quyền Overlay, MediaProjection và Accessibility cho $packageName...');
+
+    await _runCommand(adbExe, ['-s', serial, 'shell', 'appops', 'set', packageName, 'SYSTEM_ALERT_WINDOW', 'allow']);
+    await _runCommand(adbExe, ['-s', serial, 'shell', 'appops', 'set', packageName, 'PROJECT_MEDIA', 'allow']);
+    await _runCommand(adbExe, ['-s', serial, 'shell', 'appops', 'set', packageName, 'ACCESS_RESTRICTED_SETTINGS', 'allow']);
+    await _runCommand(adbExe, ['-s', serial, 'shell', 'pm', 'grant', packageName, 'android.permission.POST_NOTIFICATIONS']);
+    await _runCommand(adbExe, ['-s', serial, 'shell', 'dumpsys', 'deviceidle', 'whitelist', '+$packageName']);
+
+    final serviceComponent = '$packageName/$accessibilityServiceClass';
+    final curRes = await _runCommand(adbExe, [
+      '-s',
+      serial,
+      'shell',
+      'settings',
+      'get',
+      'secure',
+      'enabled_accessibility_services',
+    ]);
+    final merged = mergeAccessibilityServices(curRes.stdout.toString(), serviceComponent);
+
+    await _runCommand(adbExe, [
+      '-s',
+      serial,
+      'shell',
+      'settings',
+      'put',
+      'secure',
+      'enabled_accessibility_services',
+      merged,
+    ]);
+    await _runCommand(adbExe, [
+      '-s',
+      serial,
+      'shell',
+      'settings',
+      'put',
+      'secure',
+      'accessibility_enabled',
+      '1',
+    ]);
+  }
+
+  /// Ép Android `AccessibilityManagerService` phát sự kiện `ContentObserver` để bind lại `SmartAutoClickerService`
+  /// (xử lý trường hợp chuỗi setting đã tồn tại từ snapshot/boot trước nên ghi đè cùng giá trị bị Android bỏ qua).
+  Future<void> forceRebindAccessibilityService({
+    required String adbExe,
+    required String serial,
+    required String packageName,
+    Duration rebindPause = const Duration(milliseconds: 500),
+  }) async {
+    final serviceComponent = '$packageName/$accessibilityServiceClass';
+    final curRes = await _runCommand(adbExe, [
+      '-s',
+      serial,
+      'shell',
+      'settings',
+      'get',
+      'secure',
+      'enabled_accessibility_services',
+    ]);
+    final raw = curRes.stdout.toString();
+    final withoutOur = removeAccessibilityService(raw, serviceComponent);
+    final merged = mergeAccessibilityServices(raw, serviceComponent);
+
+    // 1. Gỡ tạm component của Smart-AutoClicker (giữ nguyên các dịch vụ khác) để buộc Android hủy kết nối treo
+    if (withoutOur.isEmpty) {
+      await _runCommand(adbExe, [
+        '-s',
+        serial,
+        'shell',
+        'settings',
+        'delete',
+        'secure',
+        'enabled_accessibility_services',
+      ]);
+    } else {
+      await _runCommand(adbExe, [
+        '-s',
+        serial,
+        'shell',
+        'settings',
+        'put',
+        'secure',
+        'enabled_accessibility_services',
+        withoutOur,
+      ]);
+    }
+
+    await Future.delayed(rebindPause);
+
+    // 2. Bật lại component + accessibility_enabled=1 để hệ thống bind tươi AccessibilityService ngay lập tức
+    await _runCommand(adbExe, ['-s', serial, 'shell', 'appops', 'set', packageName, 'ACCESS_RESTRICTED_SETTINGS', 'allow']);
+    await _runCommand(adbExe, [
+      '-s',
+      serial,
+      'shell',
+      'settings',
+      'put',
+      'secure',
+      'enabled_accessibility_services',
+      merged,
+    ]);
+    await _runCommand(adbExe, [
+      '-s',
+      serial,
+      'shell',
+      'settings',
+      'put',
+      'secure',
+      'accessibility_enabled',
+      '1',
+    ]);
+  }
+
+  /// Chờ AccessibilityService của Smart-AutoClicker thực sự kết nối và sẵn sàng nhận lệnh.
+  /// Nếu lần kiểm tra đầu báo chưa sẵn sàng, tự kích hoạt `forceRebindAccessibilityService` để ép Android kết nối lại.
+  Future<SmartAutoClickerStatus?> waitForAccessibilityReady({
+    required String adbExe,
+    required String serial,
+    required String packageName,
+    Duration timeout = const Duration(seconds: 18),
+    Duration pollDelay = const Duration(milliseconds: 600),
+    Duration rebindPause = const Duration(milliseconds: 500),
+  }) async {
+    final deadline = DateTime.now().add(timeout);
+    SmartAutoClickerStatus? last;
+    int rebindAttempts = 0;
+    DateTime? lastRebindAt;
+
+    while (DateTime.now().isBefore(deadline)) {
+      last = await getStatus(adbExe: adbExe, serial: serial, packageName: packageName);
+      if (last != null && last.accessibilityReady) {
+        return last;
+      }
+
+      final now = DateTime.now();
+      final canRebind = rebindAttempts < 2 &&
+          (lastRebindAt == null || now.difference(lastRebindAt) >= const Duration(seconds: 5));
+      if (canRebind && now.isBefore(deadline)) {
+        rebindAttempts++;
+        lastRebindAt = now;
+        await forceRebindAccessibilityService(
+          adbExe: adbExe,
+          serial: serial,
+          packageName: packageName,
+          rebindPause: rebindPause,
+        );
+      }
+
+      await Future.delayed(pollDelay);
+    }
+    return last;
+  }
+
+  /// Đọc trạng thái hiện tại từ tệp `remote_status.json` trên thiết bị.
+  Future<SmartAutoClickerStatus?> readRemoteStatusFile({
+    required String adbExe,
+    required String serial,
+    required String packageName,
+  }) async {
+    final remotePath = remoteStatusFilePathForPackage(packageName);
+    final res = await _runCommand(adbExe, ['-s', serial, 'shell', 'cat', remotePath]);
+    if (res.exitCode != 0) return null;
+    final raw = res.stdout.toString().trim();
+    if (raw.isEmpty || !raw.startsWith('{')) return null;
+    try {
+      final decoded = jsonDecode(raw);
+      if (decoded is Map<String, dynamic>) {
+        return SmartAutoClickerStatus.fromJson(decoded);
+      }
+      if (decoded is Map) {
+        return SmartAutoClickerStatus.fromJson(Map<String, dynamic>.from(decoded));
+      }
+    } catch (_) {}
+    return null;
+  }
+
+  Future<SmartAutoClickerStatus?> _waitForMatchingStatus({
+    required String adbExe,
+    required String serial,
+    required String packageName,
+    required String requestId,
+    Duration timeout = const Duration(seconds: 10),
+    bool autoTapMediaProjectionDialog = false,
+  }) async {
+    final deadline = DateTime.now().add(timeout);
+    final startedAt = DateTime.now();
+    bool attemptedDialogTap = false;
+
+    while (DateTime.now().isBefore(deadline)) {
+      final status = await readRemoteStatusFile(
+        adbExe: adbExe,
+        serial: serial,
+        packageName: packageName,
+      );
+      if (status != null && status.requestId == requestId) {
+        return status;
+      }
+
+      if (autoTapMediaProjectionDialog &&
+          !attemptedDialogTap &&
+          DateTime.now().difference(startedAt) >= const Duration(milliseconds: 4000)) {
+        attemptedDialogTap = true;
+        await _tryAutoConfirmMediaProjectionDialog(adbExe: adbExe, serial: serial);
+      }
+
+      await Future.delayed(const Duration(milliseconds: 350));
+    }
+    return null;
+  }
+
+  /// Fallback tự động bấm "Start now" / "Bắt đầu ngay" trên Android 14+ CHỈ KHI cửa sổ đang focus THỰC SỰ là
+  /// hộp thoại xin quyền quay màn hình `MediaProjectionPermissionActivity`.
+  /// Bắt buộc kiểm tra `dumpsys window displays` trước để TUYỆT ĐỐI KHÔNG gọi `uiautomator dump` oan
+  /// (vì `uiautomator dump` trên Android 10-16 sẽ ngắt ngang `SmartAutoClickerService` ngay giữa lúc đang khởi chạy -> gây `START_TIMEOUT`!).
+  Future<bool> _tryAutoConfirmMediaProjectionDialog({
+    required String adbExe,
+    required String serial,
+  }) async {
+    try {
+      final winRes = await _runCommand(adbExe, [
+        '-s',
+        serial,
+        'shell',
+        'dumpsys',
+        'window',
+        'displays',
+      ]);
+      final winOut = winRes.stdout.toString().toLowerCase();
+      final hasProjectionDialogWindow = winOut.contains('mediaprojectionpermissionactivity') ||
+          winOut.contains('mediaprojection') ||
+          winOut.contains('screenrecordpermission');
+      if (!hasProjectionDialogWindow) {
+        return false;
+      }
+
+      final dumpRes = await _runCommand(adbExe, [
+        '-s',
+        serial,
+        'shell',
+        'uiautomator dump /sdcard/mxh_mp_ui.xml && cat /sdcard/mxh_mp_ui.xml',
+      ]);
+      final xml = dumpRes.stdout.toString();
+      if (xml.isEmpty) return false;
+      final lowerXml = xml.toLowerCase();
+      final looksLikeProjectionDialog = lowerXml.contains('mediaprojection') ||
+          lowerXml.contains('start recording') ||
+          lowerXml.contains('start now') ||
+          lowerXml.contains('bắt đầu ngay') ||
+          lowerXml.contains('ghi hoặc truyền') ||
+          lowerXml.contains('cast');
+      if (!looksLikeProjectionDialog) return false;
+
+      // Tìm nút xác nhận (button1 hoặc text Start now / Start recording / Start / Bắt đầu ngay)
+      final nodeRegex = RegExp(r'<node\b[^>]*>', caseSensitive: false);
+      final boundsRegex = RegExp(r'bounds="\[(\d+),(\d+)\]\[(\d+),(\d+)\]"');
+      for (final m in nodeRegex.allMatches(xml)) {
+        final nodeTag = m.group(0) ?? '';
+        final lowerTag = nodeTag.toLowerCase();
+        final isConfirmBtn = lowerTag.contains('resource-id="android:id/button1"') ||
+            lowerTag.contains('text="start now"') ||
+            lowerTag.contains('text="start recording"') ||
+            lowerTag.contains('text="start"') ||
+            lowerTag.contains('text="bắt đầu ngay"') ||
+            lowerTag.contains('text="bắt đầu"') ||
+            lowerTag.contains('text="allow"') ||
+            lowerTag.contains('text="cho phép"');
+        if (!isConfirmBtn) continue;
+
+        final b = boundsRegex.firstMatch(nodeTag);
+        if (b != null) {
+          final x1 = int.parse(b.group(1)!);
+          final y1 = int.parse(b.group(2)!);
+          final x2 = int.parse(b.group(3)!);
+          final y2 = int.parse(b.group(4)!);
+          final cx = ((x1 + x2) / 2).round();
+          final cy = ((y1 + y2) / 2).round();
+          await _runCommand(adbExe, ['-s', serial, 'shell', 'input', 'tap', '$cx', '$cy']);
+          return true;
+        }
+      }
+    } catch (_) {}
+    return false;
+  }
+
+  /// Lấy trạng thái trực tiếp của Smart-AutoClicker trên thiết bị.
+  Future<SmartAutoClickerStatus?> getStatus({
+    required String adbExe,
+    required String serial,
+    required String packageName,
+  }) async {
+    final reqId = _nextRequestId();
+    await _runCommand(adbExe, [
+      '-s',
+      serial,
+      'shell',
+      'am',
+      'broadcast',
+      '-n',
+      '$packageName/$remoteReceiverClass',
+      '-a',
+      actionGetStatus,
+      '--es',
+      'request_id',
+      reqId,
+    ]);
+    return _waitForMatchingStatus(
+      adbExe: adbExe,
+      serial: serial,
+      packageName: packageName,
+      requestId: reqId,
+      timeout: const Duration(seconds: 6),
+    );
+  }
+
+  /// Lấy danh sách kịch bản Smart và Dumb đang lưu trong Smart-AutoClicker trên thiết bị.
+  Future<SmartAutoClickerStatus?> listScenarios({
+    required String adbExe,
+    required String serial,
+    required String packageName,
+  }) async {
+    final reqId = _nextRequestId();
+    await _runCommand(adbExe, [
+      '-s',
+      serial,
+      'shell',
+      'am',
+      'broadcast',
+      '-n',
+      '$packageName/$remoteReceiverClass',
+      '-a',
+      actionListScenarios,
+      '--es',
+      'request_id',
+      reqId,
+    ]);
+    return _waitForMatchingStatus(
+      adbExe: adbExe,
+      serial: serial,
+      packageName: packageName,
+      requestId: reqId,
+      timeout: const Duration(seconds: 8),
+    );
+  }
+
+  /// Đẩy tệp sao lưu kịch bản `.zip` từ máy tính lên thiết bị và nạp vào Smart-AutoClicker.
+  Future<SmartAutoClickerStatus?> pushAndImportBackup({
+    required String adbExe,
+    required String serial,
+    required String packageName,
+    required String localZipPath,
+    void Function(String status)? onStatus,
+  }) async {
+    final localFile = File(localZipPath);
+    if (!localFile.existsSync()) {
+      throw Exception('Không tìm thấy tệp kịch bản $displayAppName (.zip): $localZipPath');
+    }
+
+    final remoteDir = remoteFilesDirForPackage(packageName);
+    final remoteZipPath = '$remoteDir/mxh_import.zip';
+
+    onStatus?.call('Đang đẩy tệp kịch bản ${p.basename(localZipPath)} lên $serial...');
+    await _runCommand(adbExe, ['-s', serial, 'shell', 'mkdir', '-p', remoteDir]);
+    final pushRes = await _runCommand(adbExe, ['-s', serial, 'push', localZipPath, remoteZipPath]);
+    if (pushRes.exitCode != 0) {
+      throw Exception('Không thể đẩy tệp kịch bản lên thiết bị $serial: ${pushRes.stderr}');
+    }
+
+    onStatus?.call('Đang nạp kịch bản vào $displayAppName...');
+    final reqId = _nextRequestId();
+    await _runCommand(adbExe, [
+      '-s',
+      serial,
+      'shell',
+      'am',
+      'broadcast',
+      '-n',
+      '$packageName/$remoteReceiverClass',
+      '-a',
+      actionImportBackup,
+      '--es',
+      'request_id',
+      reqId,
+      '--es',
+      'backup_path',
+      shellQuote(remoteZipPath),
+    ]);
+
+    return _waitForMatchingStatus(
+      adbExe: adbExe,
+      serial: serial,
+      packageName: packageName,
+      requestId: reqId,
+      timeout: const Duration(seconds: 25),
+    );
+  }
+
+  /// Khởi chạy kịch bản Smart-AutoClicker (theo tên hoặc ID) thông qua Activity cầu nối.
+  Future<SmartAutoClickerStatus?> startScenario({
+    required String adbExe,
+    required String serial,
+    required String packageName,
+    int? scenarioId,
+    String? scenarioName,
+    String scenarioType = 'auto',
+    bool autoPlay = true,
+    bool hideMenu = false,
+    int durationSeconds = 0,
+  }) async {
+    final reqId = _nextRequestId();
+    final args = <String>[
+      '-s',
+      serial,
+      'shell',
+      'am',
+      'start',
+      '-n',
+      '$packageName/$remoteLauncherClass',
+      '--es',
+      'request_id',
+      reqId,
+      '--es',
+      'scenario_type',
+      scenarioType.trim().isEmpty ? 'auto' : scenarioType.trim().toLowerCase(),
+      '--ez',
+      'auto_play',
+      autoPlay ? 'true' : 'false',
+      '--ez',
+      'hide_menu',
+      hideMenu ? 'true' : 'false',
+      '--el',
+      'duration_seconds',
+      '${durationSeconds < 0 ? 0 : durationSeconds}',
+    ];
+
+    if (scenarioId != null && scenarioId > 0) {
+      args.addAll(['--el', 'scenario_id', '$scenarioId']);
+    }
+    if (scenarioName != null && scenarioName.trim().isNotEmpty) {
+      args.addAll(['--es', 'scenario_name', shellQuote(scenarioName.trim())]);
+    }
+
+    await _runCommand(adbExe, args);
+
+    return _waitForMatchingStatus(
+      adbExe: adbExe,
+      serial: serial,
+      packageName: packageName,
+      requestId: reqId,
+      timeout: const Duration(seconds: 22),
+      autoTapMediaProjectionDialog: scenarioType != 'dumb',
+    );
+  }
+
+  /// Xác định trạng thái phản hồi từ Smart-AutoClicker có thực sự đang bật và chạy nhận diện hay chưa.
+  /// Không chỉ kiểm tra `ok == true` mà bắt buộc xác nhận `accessibilityReady`, `scenarioLoaded` và `isDetecting`
+  /// (hoặc `detectionState == DETECTING`) trước khi cho phép bật bất kỳ ứng dụng nào khác nối tiếp.
+  static bool isScenarioConfirmedRunning(
+    SmartAutoClickerStatus? status, {
+    String scenarioType = 'auto',
+  }) {
+    if (status == null || !status.ok) return false;
+    if (status.error != null && status.error!.trim().isNotEmpty) return false;
+    if (!status.accessibilityReady || !status.scenarioLoaded) return false;
+    final stateUpper = status.detectionState?.trim().toUpperCase() ?? '';
+    if (stateUpper.startsWith('ERROR_')) return false;
+    final normalizedType = scenarioType.trim().toLowerCase();
+    if (normalizedType == 'dumb') {
+      return status.isDetecting || status.scenarioLoaded;
+    }
+    return status.isDetecting || stateUpper == 'DETECTING';
+  }
+
+  /// Chờ và xác minh trực tiếp qua `GET_STATUS` rằng Smart-AutoClicker đã thực sự bật và chạy ổn định
+  /// (`accessibilityReady == true`, `scenarioLoaded == true`, `isDetecting == true`).
+  /// Nếu kịch bản đã nạp nhưng đang tạm dừng (`!isDetecting`), tự gửi `RESUME_SCENARIO` một lần rồi xác minh lại.
+  Future<SmartAutoClickerStatus?> waitForScenarioRunning({
+    required String adbExe,
+    required String serial,
+    required String packageName,
+    SmartAutoClickerStatus? initialStatus,
+    String scenarioType = 'auto',
+    Duration timeout = const Duration(seconds: 10),
+    Duration pollDelay = const Duration(milliseconds: 450),
+    Duration stabilizeDelay = const Duration(milliseconds: 600),
+    bool Function()? isCancelled,
+    void Function(String status)? onStatus,
+  }) async {
+    final deadline = DateTime.now().add(timeout);
+    SmartAutoClickerStatus? last = initialStatus;
+    bool triedResume = false;
+
+    // Chờ một nhịp ngắn để chắc chắn tiến trình vừa bật không bị Android/MediaProjection ngắt ngay lập tức
+    if (stabilizeDelay > Duration.zero && DateTime.now().isBefore(deadline)) {
+      await Future.delayed(stabilizeDelay);
+    }
+
+    while (DateTime.now().isBefore(deadline)) {
+      if (isCancelled?.call() == true) return null;
+
+      final polled = await getStatus(
+        adbExe: adbExe,
+        serial: serial,
+        packageName: packageName,
+      );
+      if (polled != null) {
+        last = polled;
+        if (isScenarioConfirmedRunning(polled, scenarioType: scenarioType)) {
+          return polled;
+        }
+        if (polled.error != null && polled.error!.trim().isNotEmpty) {
+          return polled;
+        }
+        final stateUpper = polled.detectionState?.trim().toUpperCase() ?? '';
+        if (stateUpper.startsWith('ERROR_')) {
+          return polled;
+        }
+        // Kịch bản đã nạp nhưng chưa vào chế độ nhận diện -> gửi lệnh RESUME để kích hoạt chạy thật
+        if (polled.accessibilityReady &&
+            polled.scenarioLoaded &&
+            !polled.isDetecting &&
+            !triedResume) {
+          triedResume = true;
+          onStatus?.call('$displayAppName đã nạp kịch bản, đang kích hoạt chế độ nhận diện...');
+          await resumeScenario(
+            adbExe: adbExe,
+            serial: serial,
+            packageName: packageName,
+          );
+        }
+      }
+
+      if (DateTime.now().isBefore(deadline)) {
+        await Future.delayed(pollDelay);
+      }
+    }
+
+    return last;
+  }
+
+  /// Khởi chạy kịch bản Smart-AutoClicker và BẮT BUỘC xác minh đã vào trạng thái đang chạy thực sự (`DETECTING`).
+  /// Tự thử lại tối đa 1 lần (cấp lại quyền + đợi Accessibility) nếu lần đầu khởi động chậm hoặc chưa vào `DETECTING`.
+  /// Nếu vẫn không xác nhận đang chạy -> trả `confirmed: false` để chặn tuyệt đối việc mở ứng dụng mục tiêu.
+  Future<({bool confirmed, SmartAutoClickerStatus? status, String? error})> _startAndConfirmScenarioRunning({
+    required String adbExe,
+    required String serial,
+    required String packageName,
+    int? scenarioId,
+    String? scenarioName,
+    String scenarioType = 'auto',
+    bool hideMenu = false,
+    int durationSeconds = 0,
+    Duration verifyTimeout = const Duration(seconds: 10),
+    Duration verifyPollDelay = const Duration(milliseconds: 450),
+    Duration verifyStabilizeDelay = const Duration(milliseconds: 600),
+    bool Function()? isCancelled,
+    void Function(String status)? onStatus,
+  }) async {
+    SmartAutoClickerStatus? lastStatus;
+
+    for (int attempt = 1; attempt <= 2; attempt++) {
+      if (isCancelled?.call() == true) {
+        return (confirmed: false, status: lastStatus, error: null);
+      }
+
+      if (attempt == 2) {
+        onStatus?.call('$displayAppName chưa xác nhận đang chạy, đang dọn phiên và khởi động lại lần 2...');
+        try {
+          await stopScenario(adbExe: adbExe, serial: serial, packageName: packageName);
+        } catch (_) {}
+        await grantAllPermissions(
+          adbExe: adbExe,
+          serial: serial,
+          packageName: packageName,
+        );
+        await waitForAccessibilityReady(
+          adbExe: adbExe,
+          serial: serial,
+          packageName: packageName,
+          timeout: const Duration(seconds: 10),
+          pollDelay: verifyPollDelay,
+          rebindPause: verifyPollDelay,
+        );
+        if (isCancelled?.call() == true) {
+          return (confirmed: false, status: lastStatus, error: null);
+        }
+      }
+
+      final startStatus = await startScenario(
+        adbExe: adbExe,
+        serial: serial,
+        packageName: packageName,
+        scenarioId: scenarioId,
+        scenarioName: scenarioName,
+        scenarioType: scenarioType,
+        autoPlay: true,
+        hideMenu: hideMenu,
+        durationSeconds: durationSeconds,
+      );
+      lastStatus = startStatus ?? lastStatus;
+
+      if (startStatus != null && startStatus.ok) {
+        onStatus?.call('Đang xác minh $displayAppName đã bật và chạy nhận diện trước khi mở ứng dụng khác...');
+        final confirmedStatus = await waitForScenarioRunning(
+          adbExe: adbExe,
+          serial: serial,
+          packageName: packageName,
+          initialStatus: startStatus,
+          scenarioType: startStatus.activeScenarioType ?? scenarioType,
+          timeout: verifyTimeout,
+          pollDelay: verifyPollDelay,
+          stabilizeDelay: verifyStabilizeDelay,
+          isCancelled: isCancelled,
+          onStatus: onStatus,
+        );
+        lastStatus = confirmedStatus ?? startStatus;
+        if (isScenarioConfirmedRunning(
+          confirmedStatus,
+          scenarioType: confirmedStatus?.activeScenarioType ?? startStatus.activeScenarioType ?? scenarioType,
+        )) {
+          return (confirmed: true, status: confirmedStatus, error: null);
+        }
+      } else if (startStatus != null &&
+          startStatus.error != null &&
+          startStatus.error!.toUpperCase().contains('SCENARIO_NOT_FOUND')) {
+        // Thiếu kịch bản thật thì thử lại cũng không có, trả lỗi ngay
+        return (
+          confirmed: false,
+          status: startStatus,
+          error: _formatRemoteError(startStatus.error!),
+        );
+      }
+    }
+
+    // Dọn phiên dở dang nếu có để không để lại lớp phủ treo
+    try {
+      await stopScenario(adbExe: adbExe, serial: serial, packageName: packageName);
+    } catch (_) {}
+
+    final errCode = lastStatus?.error;
+    final formattedErr = (errCode != null && errCode.trim().isNotEmpty)
+        ? _formatRemoteError(errCode)
+        : (lastStatus == null
+            ? _formatRemoteError('START_TIMEOUT')
+            : '$displayAppName chưa xác nhận vào trạng thái đang chạy '
+                '(accessibilityReady=${lastStatus.accessibilityReady}, '
+                'scenarioLoaded=${lastStatus.scenarioLoaded}, '
+                'isDetecting=${lastStatus.isDetecting}, '
+                'state=${lastStatus.detectionState ?? "unknown"}) — đã chặn không mở ứng dụng mục tiêu.');
+    return (confirmed: false, status: lastStatus, error: formattedErr);
+  }
+
+  /// Dừng kịch bản đang chạy trên thiết bị và đóng lớp phủ Smart-AutoClicker.
+  Future<SmartAutoClickerStatus?> stopScenario({
+    required String adbExe,
+    required String serial,
+    required String packageName,
+  }) async {
+    final reqId = _nextRequestId();
+    await _runCommand(adbExe, [
+      '-s',
+      serial,
+      'shell',
+      'am',
+      'broadcast',
+      '-n',
+      '$packageName/$remoteReceiverClass',
+      '-a',
+      actionStopScenario,
+      '--es',
+      'request_id',
+      reqId,
+    ]);
+    return _waitForMatchingStatus(
+      adbExe: adbExe,
+      serial: serial,
+      packageName: packageName,
+      requestId: reqId,
+      timeout: const Duration(seconds: 6),
+    );
+  }
+
+  /// Tạm dừng nhận diện Smart-AutoClicker (giữ nguyên phiên kịch bản để AI có thể đọc màn hình & thao tác chen ngang an toàn).
+  Future<SmartAutoClickerStatus?> pauseScenario({
+    required String adbExe,
+    required String serial,
+    required String packageName,
+  }) async {
+    final reqId = _nextRequestId();
+    await _runCommand(adbExe, [
+      '-s',
+      serial,
+      'shell',
+      'am',
+      'broadcast',
+      '-n',
+      '$packageName/$remoteReceiverClass',
+      '-a',
+      actionPauseScenario,
+      '--es',
+      'request_id',
+      reqId,
+    ]);
+    return _waitForMatchingStatus(
+      adbExe: adbExe,
+      serial: serial,
+      packageName: packageName,
+      requestId: reqId,
+      timeout: const Duration(seconds: 6),
+    );
+  }
+
+  /// Tiếp tục chạy nhận diện Smart-AutoClicker sau khi tạm dừng.
+  Future<SmartAutoClickerStatus?> resumeScenario({
+    required String adbExe,
+    required String serial,
+    required String packageName,
+  }) async {
+    final reqId = _nextRequestId();
+    await _runCommand(adbExe, [
+      '-s',
+      serial,
+      'shell',
+      'am',
+      'broadcast',
+      '-n',
+      '$packageName/$remoteReceiverClass',
+      '-a',
+      actionResumeScenario,
+      '--es',
+      'request_id',
+      reqId,
+    ]);
+    return _waitForMatchingStatus(
+      adbExe: adbExe,
+      serial: serial,
+      packageName: packageName,
+      requestId: reqId,
+      timeout: const Duration(seconds: 6),
+    );
+  }
+
+  /// Xuất cây giao diện XML của ứng dụng đang mở ở tiền cảnh thông qua chính `SmartAutoClickerService`
+  /// (nhanh ~15ms và tuyệt đối KHÔNG gọi `uiautomator dump`, nên KHÔNG làm ngắt AccessibilityService).
+  Future<String?> dumpUiTreeRemote({
+    required String adbExe,
+    required String serial,
+    required String packageName,
+  }) async {
+    final reqId = _nextRequestId();
+    await _runCommand(adbExe, [
+      '-s',
+      serial,
+      'shell',
+      'am',
+      'broadcast',
+      '-n',
+      '$packageName/$remoteReceiverClass',
+      '-a',
+      actionDumpUiTree,
+      '--es',
+      'request_id',
+      reqId,
+    ]);
+    final status = await _waitForMatchingStatus(
+      adbExe: adbExe,
+      serial: serial,
+      packageName: packageName,
+      requestId: reqId,
+      timeout: const Duration(seconds: 5),
+    );
+    if (status == null || !status.ok) return null;
+    final dumpPath = remoteUiDumpFilePathForPackage(packageName);
+    final catRes = await _runCommand(adbExe, ['-s', serial, 'shell', 'cat', dumpPath]);
+    if (catRes.exitCode != 0) return null;
+    final xml = catRes.stdout.toString();
+    return xml.contains('<hierarchy') ? xml : null;
+  }
+
+  /// Nhập trực tiếp chuỗi UTF-8 tiếng Việt vào ô `EditText` đang focus thông qua `AccessibilityNodeInfo.ACTION_SET_TEXT`
+  /// bên trong Smart-AutoClicker (không cần ADBKeyboard hay clipboard).
+  Future<bool> setFocusedTextRemote({
+    required String adbExe,
+    required String serial,
+    required String packageName,
+    required String text,
+  }) async {
+    final reqId = _nextRequestId();
+    final b64 = base64Encode(utf8.encode(text));
+    await _runCommand(adbExe, [
+      '-s',
+      serial,
+      'shell',
+      'am',
+      'broadcast',
+      '-n',
+      '$packageName/$remoteReceiverClass',
+      '-a',
+      actionSetFocusedText,
+      '--es',
+      'request_id',
+      reqId,
+      '--es',
+      'text_b64',
+      b64,
+    ]);
+    final status = await _waitForMatchingStatus(
+      adbExe: adbExe,
+      serial: serial,
+      packageName: packageName,
+      requestId: reqId,
+      timeout: const Duration(seconds: 5),
+    );
+    return status != null && status.ok;
+  }
+
+  /// Cấp sẵn quyền `POST_NOTIFICATIONS` cho các ứng dụng MXH mục tiêu (YouTube, TikTok, Facebook, Instagram...)
+  /// để Android 13-16 không bật popup "Allow ... to send you notifications?" che màn hình khi mở ứng dụng.
+  Future<void> preGrantSocialAppNotifications({
+    required String adbExe,
+    required String serial,
+    required SocialPlatformSpec spec,
+  }) async {
+    for (final pkg in spec.candidatePackages.take(3)) {
+      if (pkg.trim().isEmpty) continue;
+      try {
+        await _runCommand(adbExe, [
+          '-s',
+          serial,
+          'shell',
+          'pm',
+          'grant',
+          pkg.trim(),
+          'android.permission.POST_NOTIFICATIONS',
+        ]);
+      } catch (_) {}
+    }
+  }
+
+  /// Các gói ứng dụng ngoại lai thường bị quảng cáo Facebook/TikTok/YouTube đá sang khi vô tình chạm trúng bài Được tài trợ.
+  static bool isAdRedirectExternalPackage(String? pkg, SocialPlatformSpec spec) {
+    final pLower = pkg?.trim().toLowerCase() ?? '';
+    if (pLower.isEmpty) return false;
+    if (spec.candidatePackages.any((c) => c.toLowerCase() == pLower)) return false;
+    return pLower == 'com.android.chrome' ||
+        pLower == 'com.android.vending' ||
+        pLower == 'com.android.browser' ||
+        pLower == 'com.facebook.orca' ||
+        pLower == 'com.whatsapp' ||
+        pLower.contains('chromium') ||
+        pLower.contains('sbrowser') ||
+        pLower.contains('brave.browser') ||
+        pLower.contains('opera.browser') ||
+        pLower.contains('microsoft.emmx') ||
+        pLower.contains('firefox');
+  }
+
+  /// Tự động phát hiện và thoát các popup thông báo / xin quyền / Form quảng cáo Facebook (Lead Ad Form) /
+  /// hộp thoại "Rời khỏi biểu mẫu?" / trình duyệt quảng cáo trong app / bị đá sang Chrome hoặc CH Play
+  /// thông qua cầu nối native `DUMP_UI_TREE` (nhanh ~15ms và tuyệt đối KHÔNG gọi `uiautomator dump`).
+  Future<int> dismissBlockingPopupsViaBridge({
+    required String adbExe,
+    required String serial,
+    required String packageName,
+    SocialPlatformSpec? expectedPlatformSpec,
+    int maxPasses = 3,
+    Duration settleDelay = const Duration(milliseconds: 900),
+    int? screenWidthOverride,
+    int? screenHeightOverride,
+    bool skipUiBridgeCheck = false,
+    bool swipePastAfterAdDismiss = true,
+    Future<void> Function(({
+      String xml,
+      int left,
+      int top,
+      int right,
+      int bottom,
+      String label,
+      bool isAdForm,
+      String reason,
+    }))? onBeforeDismissDetected,
+    void Function(String status)? onStatus,
+  }) async {
+    int dismissedCount = 0;
+    bool escapedAdScreen = false;
+    try {
+      if (!skipUiBridgeCheck) {
+        final hasUiBridge = await hasUiTreeBridgeInstalled(
+          adbExe: adbExe,
+          serial: serial,
+          packageName: packageName,
+        );
+        if (!hasUiBridge) return 0;
+      }
+
+      int width = screenWidthOverride ?? 0;
+      int height = screenHeightOverride ?? 0;
+      if (width <= 0 || height <= 0) {
+        final wmRes = await _runCommand(adbExe, ['-s', serial, 'shell', 'wm', 'size']);
+        final sizeMatch = RegExp(r'(\d+)\s*x\s*(\d+)').allMatches(wmRes.stdout.toString()).lastOrNull;
+        width = int.tryParse(sizeMatch?.group(1) ?? '') ?? 1080;
+        height = int.tryParse(sizeMatch?.group(2) ?? '') ?? 1920;
+      }
+
+      for (int i = 0; i < maxPasses; i++) {
+        final xml = await dumpUiTreeRemote(
+          adbExe: adbExe,
+          serial: serial,
+          packageName: packageName,
+        );
+        if (xml == null || xml.isEmpty) break;
+
+        final detected = SmartScenarioBuilderService.detectBlockingOverlayOrAdFormInXml(
+          xmlContent: xml,
+          screenWidth: width,
+          screenHeight: height,
+        );
+        if (detected != null) {
+          if (detected.isAdForm) escapedAdScreen = true;
+          if (detected.cx != null && detected.cy != null) {
+            if (onBeforeDismissDetected != null &&
+                detected.left != null &&
+                detected.top != null &&
+                detected.right != null &&
+                detected.bottom != null) {
+              try {
+                await onBeforeDismissDetected((
+                  xml: xml,
+                  left: detected.left!,
+                  top: detected.top!,
+                  right: detected.right!,
+                  bottom: detected.bottom!,
+                  label: detected.label,
+                  isAdForm: detected.isAdForm,
+                  reason: detected.reason,
+                ));
+              } catch (_) {}
+            }
+            onStatus?.call(
+              detected.isAdForm
+                  ? 'Phát hiện form/màn hình quảng cáo — đang tự động đóng ("${detected.label}")...'
+                  : 'Đang tự động tắt popup che màn hình ("${detected.label}")...',
+            );
+            await _runCommand(adbExe, [
+              '-s',
+              serial,
+              'shell',
+              'input',
+              'tap',
+              '${detected.cx}',
+              '${detected.cy}',
+            ]);
+          } else if (detected.pressBack) {
+            onStatus?.call('Phát hiện ${detected.label} — đang tự động bấm quay lại để thoát về bảng tin...');
+            await _runCommand(adbExe, ['-s', serial, 'shell', 'input', 'keyevent', '4']);
+          }
+          dismissedCount++;
+          await Future.delayed(settleDelay);
+          continue;
+        }
+
+        // Kiểm tra trường hợp bài quảng cáo đá văng sang trình duyệt ngoài (Chrome) / CH Play / Messenger
+        if (expectedPlatformSpec != null && expectedPlatformSpec.candidatePackages.isNotEmpty) {
+          final dominantPkg = SmartScenarioBuilderService.extractDominantPackageFromXml(xml);
+          if (isAdRedirectExternalPackage(dominantPkg, expectedPlatformSpec)) {
+            escapedAdScreen = true;
+            dismissedCount++;
+            onStatus?.call(
+              'Phát hiện quảng cáo chuyển sang $dominantPkg — đang tự động quay lại ${expectedPlatformSpec.displayName}...',
+            );
+            await _runCommand(adbExe, ['-s', serial, 'shell', 'input', 'keyevent', '4']);
+            await Future.delayed(settleDelay);
+            // Nếu ở lượt cuối vẫn chưa về được app mục tiêu -> gọi trực tiếp launcher của app mục tiêu
+            if (i == maxPasses - 1) {
+              await _runCommand(adbExe, [
+                '-s',
+                serial,
+                'shell',
+                'monkey',
+                '-p',
+                expectedPlatformSpec.candidatePackages.first,
+                '-c',
+                'android.intent.category.LAUNCHER',
+                '1',
+              ]);
+            }
+            continue;
+          }
+        }
+
+        break;
+      }
+
+      // Sau khi thoát form quảng cáo / trình duyệt quảng cáo -> vuốt nhẹ qua hẳn bài quảng cáo để tránh bấm lại vào chính nó
+      if (escapedAdScreen && swipePastAfterAdDismiss) {
+        final sx = (width * 0.5).round();
+        final sy1 = (height * (expectedPlatformSpec?.swipeStartYRatio ?? 0.77)).round();
+        final sy2 = (height * (expectedPlatformSpec?.swipeEndYRatio ?? 0.27)).round();
+        await _runCommand(adbExe, [
+          '-s',
+          serial,
+          'shell',
+          'input',
+          'swipe',
+          '$sx',
+          '$sy1',
+          '$sx',
+          '$sy2',
+          '340',
+        ]);
+      }
+    } catch (_) {}
+    return dismissedCount;
+  }
+
+  /// Chuẩn hóa đường dẫn mục tiêu trước khi mở trên Android (vd: `www.youtube.com` -> `https://www.youtube.com/shorts`).
+  static String normalizeTargetUrlForPlatform(String? rawTargetUrl, SocialPlatformSpec spec) {
+    final rawCleanUrl = rawTargetUrl?.trim() ?? '';
+    String cleanUrl = rawCleanUrl.toLowerCase().startsWith('www.') ? 'https://$rawCleanUrl' : rawCleanUrl;
+    if (spec.id == 'youtube' && cleanUrl.isNotEmpty) {
+      final uri = Uri.tryParse(cleanUrl);
+      final pathClean = (uri?.path ?? '').replaceAll('/', '').trim();
+      final hasQuery = (uri?.query ?? '').trim().isNotEmpty;
+      if (pathClean.isEmpty && !hasQuery) {
+        cleanUrl = 'https://www.youtube.com/shorts';
+      }
+    }
+    return cleanUrl;
+  }
+
+  /// Bắn custom Android Broadcast để kích hoạt sự kiện `OnBroadcastReceived` bên trong kịch bản Smart-AutoClicker.
+  Future<void> triggerCustomBroadcast({
+    required String adbExe,
+    required String serial,
+    required String broadcastAction,
+  }) async {
+    final action = broadcastAction.trim();
+    if (action.isEmpty) return;
+    await _runCommand(adbExe, ['-s', serial, 'shell', 'am', 'broadcast', '-a', shellQuote(action)]);
+  }
+
+  /// Kiểm tra nhanh trạng thái cài đặt, quyền và danh sách kịch bản Smart-AutoClicker trên một thiết bị ADB.
+  Future<SmartAutoClickerDeviceReport> inspectDevice({
+    required String serial,
+    String? adbExeOverride,
+    bool autoInstallAndGrant = false,
+    String? apkPathOverride,
+    void Function(String status)? onStatus,
+  }) async {
+    final adbExe = (adbExeOverride != null && adbExeOverride.trim().isNotEmpty)
+        ? adbExeOverride.trim()
+        : await _adbManager.resolveAdbPath();
+
+    try {
+      String? pkg;
+      if (autoInstallAndGrant) {
+        pkg = await ensureInstalled(
+          adbExe: adbExe,
+          serial: serial,
+          apkPathOverride: apkPathOverride,
+          onStatus: onStatus,
+        );
+        await grantAllPermissions(
+          adbExe: adbExe,
+          serial: serial,
+          packageName: pkg,
+          onStatus: onStatus,
+        );
+        await waitForAccessibilityReady(
+          adbExe: adbExe,
+          serial: serial,
+          packageName: pkg,
+        );
+      } else {
+        pkg = await detectInstalledPackage(adbExe: adbExe, serial: serial);
+      }
+
+      if (pkg == null) {
+        return const SmartAutoClickerDeviceReport(
+          installed: false,
+          hasRemoteBridge: false,
+          error: 'Thiết bị chưa cài đặt $displayAppName.',
+        );
+      }
+
+      final hasBridge = await hasRemoteBridgeInstalled(
+        adbExe: adbExe,
+        serial: serial,
+        packageName: pkg,
+      );
+      if (!hasBridge) {
+        return SmartAutoClickerDeviceReport(
+          installed: true,
+          hasRemoteBridge: false,
+          packageName: pkg,
+          error: 'Bản $displayAppName trên máy chưa tích hợp ADB Remote Bridge.',
+        );
+      }
+
+      final listStatus = await listScenarios(
+        adbExe: adbExe,
+        serial: serial,
+        packageName: pkg,
+      );
+      if (listStatus == null) {
+        return SmartAutoClickerDeviceReport(
+          installed: true,
+          hasRemoteBridge: true,
+          packageName: pkg,
+          error: 'Không nhận được phản hồi trạng thái từ $displayAppName.',
+        );
+      }
+
+      return SmartAutoClickerDeviceReport(
+        installed: true,
+        hasRemoteBridge: true,
+        packageName: pkg,
+        accessibilityReady: listStatus.accessibilityReady,
+        overlayGranted: listStatus.overlayPermissionGranted,
+        scenarios: listStatus.scenarios,
+        error: listStatus.ok ? null : listStatus.error,
+      );
+    } catch (e) {
+      return SmartAutoClickerDeviceReport(
+        installed: false,
+        hasRemoteBridge: false,
+        error: e.toString(),
+      );
+    }
+  }
+
+  /// Thực thi trọn gói một tác vụ Smart-AutoClicker theo lịch trình trên thiết bị Android:
+  /// cài APK + cấp quyền -> nạp backup `.zip` (nếu có) -> mở URL/app đích (nếu có)
+  /// -> chạy kịch bản trong `durationSeconds` giây -> giám sát & dừng sạch sẽ.
+  Future<SmartAutoClickerRunResult> runScheduledScenario({
+    required String serial,
+    String? adbExeOverride,
+    String? apkPathOverride,
+    String? scenarioName,
+    int? scenarioId,
+    String scenarioType = 'auto',
+    String? backupZipPath,
+    String? targetUrl,
+    String? broadcastAction,
+    List<String>? requestedActions,
+    String commentStyle = 'ai_contextual',
+    String? commentContent,
+    int durationSeconds = 120,
+    bool hideMenu = false,
+    String? personaKey,
+    String? personaName,
+    String? personaDescription,
+    bool autoLearnIfMissing = true,
+    bool recordHistory = true,
+    Duration pollInterval = const Duration(seconds: 2),
+    Duration liveCommentInitialDelay = const Duration(seconds: 8),
+    Duration liveCommentInterval = const Duration(seconds: 22),
+    Duration adGuardInterval = const Duration(seconds: 3),
+    bool enableLiveSelfLearning = true,
+    Duration liveSelfLearnInterval = const Duration(seconds: 24),
+    int maxLiveSelfLearnsPerRun = 3,
+    SmartLiveCommentService? liveCommentServiceOverride,
+    SmartScenarioBuilderService? scenarioBuilderOverride,
+    void Function(String status)? onStatus,
+    required bool Function() isCancelled,
+  }) async {
+    final adbExe = (adbExeOverride != null && adbExeOverride.trim().isNotEmpty)
+        ? adbExeOverride.trim()
+        : await _adbManager.resolveAdbPath();
+
+    final spec = SocialPlatformSpec.resolve(
+      platformOrHint: '${scenarioName ?? ''} ${targetUrl ?? ''}',
+      packageName: targetUrl,
+    );
+    final runStartWall = DateTime.now();
+
+    Future<void> logRunOutcome({
+      required String resolvedScenarioName,
+      required String status,
+      required String summary,
+    }) async {
+      if (!recordHistory) return;
+      final elapsed = DateTime.now().difference(runStartWall).inSeconds;
+      try {
+        await DatabaseService().insertClickerActivityLog(ClickerActivityLog(
+          personaKey: personaKey,
+          personaName: personaName,
+          deviceSerial: serial,
+          platform: spec.id,
+          packageName: spec.candidatePackages.firstOrNull ?? '',
+          scenarioName: resolvedScenarioName,
+          actionType: 'scheduled_run',
+          status: status,
+          durationSeconds: elapsed,
+          summary: summary,
+          metadata: {
+            if (targetUrl != null && targetUrl.trim().isNotEmpty) 'targetUrl': targetUrl.trim(),
+            'plannedDurationSeconds': durationSeconds,
+          },
+        ));
+        await DatabaseService().recordClickerKnowledgeUsage(
+          scenarioName: resolvedScenarioName,
+          platform: spec.id,
+          success: status == 'success',
+        );
+      } catch (_) {}
+    }
+
+    final normalizedActionsEarly = (requestedActions ?? const <String>[])
+        .map((e) => e.trim().toLowerCase())
+        .where((e) => e.isNotEmpty && e != 'smart_clicker')
+        .toList();
+    final wantsLiveAiCommentEarly = normalizedActionsEarly.contains('comment') &&
+        commentStyle.trim().toLowerCase() != 'fixed';
+
+    String? packageName;
+    try {
+      packageName = await ensureInstalled(
+        adbExe: adbExe,
+        serial: serial,
+        apkPathOverride: apkPathOverride,
+        requireUiTreeBridge: wantsLiveAiCommentEarly,
+        onStatus: onStatus,
+      );
+      if (isCancelled()) {
+        return const SmartAutoClickerRunResult(completed: false, cancelled: true);
+      }
+
+      await grantAllPermissions(
+        adbExe: adbExe,
+        serial: serial,
+        packageName: packageName,
+        onStatus: onStatus,
+      );
+      if (isCancelled()) {
+        return const SmartAutoClickerRunResult(completed: false, cancelled: true);
+      }
+
+      onStatus?.call('Đang kiểm tra dịch vụ Accessibility của $displayAppName...');
+      final readyStatus = await waitForAccessibilityReady(
+        adbExe: adbExe,
+        serial: serial,
+        packageName: packageName,
+      );
+      if (readyStatus == null || !readyStatus.accessibilityReady) {
+        final msg = 'Dịch vụ Accessibility của $displayAppName trên $serial chưa sẵn sàng.';
+        await logRunOutcome(
+          resolvedScenarioName: scenarioName?.trim().isNotEmpty == true ? scenarioName!.trim() : spec.defaultScenarioName,
+          status: 'failed',
+          summary: msg,
+        );
+        return SmartAutoClickerRunResult(
+          completed: false,
+          failureReason: msg,
+          lastStatus: readyStatus,
+        );
+      }
+
+      String effectiveScenarioName = scenarioName?.trim() ?? '';
+      int? effectiveScenarioId = (scenarioId != null && scenarioId > 0) ? scenarioId : null;
+      String effectiveBackupZip = backupZipPath?.trim() ?? '';
+      final normalizedActions = (requestedActions ?? const <String>[])
+          .map((e) => e.trim().toLowerCase())
+          .where((e) => e.isNotEmpty && e != 'smart_clicker')
+          .toList();
+      final wantsComment = normalizedActions.contains('comment');
+      final normalizedCommentStyle = commentStyle.trim().toLowerCase() == 'fixed' ? 'fixed' : 'ai_contextual';
+      final useLiveAiComment = wantsComment && normalizedCommentStyle == 'ai_contextual';
+
+      // Khi bình luận theo ngữ cảnh AI trực tiếp (mặc định):
+      // Smart-AutoClicker CHỈ chạy các hành động cơ học 0 token (lướt, like, follow, đóng popup),
+      // còn bước đọc bài & bình luận do SmartLiveCommentService đảm nhận theo nhịp tạm dừng -> bình luận -> chạy tiếp.
+      final nativeActions = useLiveAiComment
+          ? normalizedActions.where((a) => a != 'comment').toList()
+          : normalizedActions;
+      final effectiveNativeActions = (useLiveAiComment && nativeActions.isEmpty)
+          ? const <String>['scroll', 'dismiss_popup']
+          : nativeActions;
+
+      final sampleComments = useLiveAiComment
+          ? const <String>[]
+          : (commentContent ?? '')
+              .split(RegExp(r'[\r\n]+'))
+              .map((e) => e.trim())
+              .where((e) => e.isNotEmpty)
+              .toList();
+
+      // Với chế độ AI ngữ cảnh, bỏ qua danh sách câu mẫu cũ nhiều dòng để chỉ giữ lại gợi ý phong cách thật sự (nếu có)
+      String? aiStyleHint;
+      if (useLiveAiComment) {
+        final rawHint = (commentContent ?? '').trim();
+        if (rawHint.isNotEmpty) {
+          final defaultSamples = SmartScenarioBuilderService.defaultSampleCommentsForPlatform(spec.id);
+          final hintLines = rawHint
+              .split(RegExp(r'[\r\n]+'))
+              .map((e) => e.trim())
+              .where((e) => e.isNotEmpty)
+              .toList();
+          final looksLikeLegacyStaticList = hintLines.length >= 2 &&
+              hintLines.any((line) => defaultSamples.contains(line));
+          if (!looksLikeLegacyStaticList) {
+            aiStyleHint = rawHint;
+          }
+        }
+      }
+
+      final needsCustomActionBuild = effectiveNativeActions.contains('comment') ||
+          effectiveNativeActions.contains('subscribe') ||
+          effectiveNativeActions.contains('watch_video') ||
+          effectiveNativeActions.contains('view_photo') ||
+          (effectiveNativeActions.isNotEmpty && !effectiveNativeActions.contains('like'));
+
+      if (useLiveAiComment) {
+        final combinedAutoName = SmartScenarioBuilderService.buildScenarioNameForActions(
+          spec,
+          normalizedActions,
+        );
+        if (effectiveScenarioName.isEmpty ||
+            effectiveScenarioName.toLowerCase() == combinedAutoName.toLowerCase()) {
+          effectiveScenarioName = SmartScenarioBuilderService.buildScenarioNameForActions(
+            spec,
+            effectiveNativeActions,
+          );
+        }
+      } else if (effectiveScenarioName.isEmpty && effectiveNativeActions.isNotEmpty) {
+        effectiveScenarioName = SmartScenarioBuilderService.buildScenarioNameForActions(
+          spec,
+          effectiveNativeActions,
+        );
+      }
+
+      // Nếu chưa chỉ định tệp .zip mà thiết bị chưa có kịch bản -> tự lấy từ kho tri thức đã học trong SQLite,
+      // hoặc nếu chưa từng học -> tự cho AI học giao diện phần mềm trực tiếp trên thiết bị rồi nạp vào Smart-AutoClicker.
+      bool alreadyPresentOnDevice = false;
+      if (effectiveBackupZip.isEmpty && effectiveScenarioId == null) {
+        try {
+          final listed = await listScenarios(adbExe: adbExe, serial: serial, packageName: packageName);
+          final existing = listed?.scenarios ?? const <SmartAutoClickerScenario>[];
+          alreadyPresentOnDevice = effectiveScenarioName.isNotEmpty
+              ? existing.any((s) => s.name.toLowerCase() == effectiveScenarioName.toLowerCase())
+              : existing.any((s) => s.isSmart);
+          if (!alreadyPresentOnDevice) {
+            final learned = await DatabaseService().findBestClickerKnowledge(
+              scenarioName: effectiveScenarioName.isNotEmpty ? effectiveScenarioName : null,
+              platform: spec.id,
+            );
+            final exactNameMatch = learned != null &&
+                effectiveScenarioName.isNotEmpty &&
+                learned.scenarioName.toLowerCase() == effectiveScenarioName.toLowerCase();
+            if (learned != null &&
+                File(learned.scenarioZipPath).existsSync() &&
+                (!needsCustomActionBuild || exactNameMatch)) {
+              effectiveBackupZip = learned.scenarioZipPath;
+              effectiveScenarioName = learned.scenarioName;
+            }
+          }
+        } catch (_) {}
+      }
+
+      if (effectiveBackupZip.isEmpty &&
+          effectiveScenarioId == null &&
+          !alreadyPresentOnDevice &&
+          autoLearnIfMissing) {
+        onStatus?.call('Thiết bị chưa có kịch bản cho ${spec.displayName} — AI đang tự học giao diện để nạp kiến thức...');
+        final builder = SmartScenarioBuilderService(clickerService: this);
+        final cleanTarget = targetUrl?.trim() ?? '';
+        final learnedRes = await builder.learnAndBuildScenario(
+          serial: serial,
+          platform: spec.id,
+          explicitPackage: (cleanTarget.isNotEmpty &&
+                  !cleanTarget.startsWith('http') &&
+                  !cleanTarget.toLowerCase().startsWith('www.'))
+              ? cleanTarget
+              : null,
+          customScenarioName: effectiveScenarioName.isNotEmpty
+              ? effectiveScenarioName
+              : SmartScenarioBuilderService.buildScenarioNameForActions(spec, effectiveNativeActions),
+          personaKey: personaKey,
+          personaName: personaName,
+          adbExeOverride: adbExe,
+          autoImportToDevice: true,
+          enabledActions: effectiveNativeActions.isNotEmpty ? effectiveNativeActions : null,
+          sampleComments: sampleComments,
+          onStatus: onStatus,
+        );
+        if (learnedRes.success && learnedRes.knowledge != null) {
+          effectiveScenarioName = learnedRes.knowledge!.scenarioName;
+          alreadyPresentOnDevice = learnedRes.importedToDevice;
+          if (!alreadyPresentOnDevice && File(learnedRes.knowledge!.scenarioZipPath).existsSync()) {
+            effectiveBackupZip = learnedRes.knowledge!.scenarioZipPath;
+          }
+        } else if (!alreadyPresentOnDevice && effectiveBackupZip.isEmpty) {
+          final learnErr = learnedRes.message.trim().isNotEmpty
+              ? learnedRes.message.trim()
+              : 'AI chưa học được giao diện ${spec.displayName} trên thiết bị $serial.';
+          await logRunOutcome(
+            resolvedScenarioName: effectiveScenarioName.isNotEmpty ? effectiveScenarioName : spec.defaultScenarioName,
+            status: 'failed',
+            summary: learnErr,
+          );
+          return SmartAutoClickerRunResult(
+            completed: false,
+            failureReason: learnErr,
+          );
+        }
+        // Quá trình AI học UI vừa mở app mẫu và dùng uiautomator dump (làm Android tạm ngắt AccessibilityService),
+        // nên thu gọn về màn hình HOME rồi đợi Accessibility kết nối lại để Smart-AutoClicker luôn bật TRƯỚC ứng dụng mục tiêu!
+        if (!isCancelled()) {
+          await _runCommand(adbExe, ['-s', serial, 'shell', 'input', 'keyevent', '3']);
+          await waitForAccessibilityReady(
+            adbExe: adbExe,
+            serial: serial,
+            packageName: packageName,
+            timeout: const Duration(seconds: 15),
+          );
+        }
+      }
+
+      if (effectiveBackupZip.isNotEmpty) {
+        final importStatus = await pushAndImportBackup(
+          adbExe: adbExe,
+          serial: serial,
+          packageName: packageName,
+          localZipPath: effectiveBackupZip,
+          onStatus: onStatus,
+        );
+        if (importStatus == null || !importStatus.ok) {
+          final msg = 'Nạp tệp kịch bản .zip thất bại: ${importStatus?.error ?? 'Không phản hồi'}';
+          await logRunOutcome(
+            resolvedScenarioName: effectiveScenarioName.isNotEmpty ? effectiveScenarioName : spec.defaultScenarioName,
+            status: 'failed',
+            summary: msg,
+          );
+          return SmartAutoClickerRunResult(
+            completed: false,
+            failureReason: msg,
+            lastStatus: importStatus,
+          );
+        }
+        if (effectiveScenarioName.isEmpty && effectiveScenarioId == null && importStatus.scenarios.isNotEmpty) {
+          final sorted = List<SmartAutoClickerScenario>.from(importStatus.scenarios)
+            ..sort((a, b) => b.id.compareTo(a.id));
+          effectiveScenarioId = sorted.first.id;
+          effectiveScenarioName = sorted.first.name;
+        }
+      }
+
+      if (isCancelled()) {
+        return const SmartAutoClickerRunResult(completed: false, cancelled: true);
+      }
+
+      // Quy tắc chuẩn: Cấp sẵn quyền thông báo cho app MXH -> CHẠY SMART-AUTOCLICKER TRƯỚC -> rồi mới MỞ ỨNG DỤNG / LINK MỤC TIÊU SAU
+      // -> sau đó tự tắt mọi popup thông báo/xin quyền nếu còn sót.
+      await preGrantSocialAppNotifications(
+        adbExe: adbExe,
+        serial: serial,
+        spec: spec,
+      );
+
+      final isContinuous = durationSeconds <= 0;
+      final effectiveDuration = isContinuous ? 0 : durationSeconds;
+      // Luôn ẩn thanh menu nổi Smart-AutoClicker khi chạy chế độ Lai AI để lệnh chạm vào nút Comment/EditText
+      // tuyệt đối không chạm nhầm trúng nút Cấu hình (Scenario) hoặc nút Play/Pause nổi đè lên màn hình!
+      final effectiveHideMenu = hideMenu || useLiveAiComment;
+      final label = effectiveScenarioName.isNotEmpty
+          ? effectiveScenarioName
+          : (effectiveScenarioId != null ? '#$effectiveScenarioId' : 'kịch bản mới nhất');
+      final durationLabel = isContinuous ? 'chạy liên tục tới khi tự tắt bằng tay' : '${effectiveDuration}s';
+      onStatus?.call('Đang khởi chạy và xác minh $displayAppName "$label" trước ($durationLabel)...');
+
+      final fastVerifyMode = pollInterval < const Duration(milliseconds: 500);
+      final launchCheck = await _startAndConfirmScenarioRunning(
+        adbExe: adbExe,
+        serial: serial,
+        packageName: packageName,
+        scenarioId: effectiveScenarioId,
+        scenarioName: effectiveScenarioName.isNotEmpty ? effectiveScenarioName : null,
+        scenarioType: scenarioType,
+        hideMenu: effectiveHideMenu,
+        durationSeconds: effectiveDuration,
+        verifyTimeout: fastVerifyMode ? const Duration(seconds: 2) : const Duration(seconds: 10),
+        verifyPollDelay: fastVerifyMode ? const Duration(milliseconds: 30) : const Duration(milliseconds: 450),
+        verifyStabilizeDelay: fastVerifyMode ? const Duration(milliseconds: 20) : const Duration(milliseconds: 600),
+        isCancelled: isCancelled,
+        onStatus: onStatus,
+      );
+
+      if (isCancelled()) {
+        await stopScenario(adbExe: adbExe, serial: serial, packageName: packageName);
+        return const SmartAutoClickerRunResult(completed: false, cancelled: true);
+      }
+
+      final startStatus = launchCheck.status;
+      if (!launchCheck.confirmed || startStatus == null) {
+        final err = launchCheck.error ?? _formatRemoteError(startStatus?.error ?? 'START_TIMEOUT');
+        await logRunOutcome(
+          resolvedScenarioName: label,
+          status: 'failed',
+          summary: err,
+        );
+        return SmartAutoClickerRunResult(
+          completed: false,
+          failureReason: err,
+          lastStatus: startStatus,
+        );
+      }
+
+      final resolvedName = startStatus.activeScenarioName ?? label;
+      final resolvedType = startStatus.activeScenarioType ?? scenarioType;
+
+      // CHỐT BẮT BUỘC: Chỉ đến đây khi Smart-AutoClicker ĐÃ ĐƯỢC XÁC NHẬN đang bật & chạy nhận diện!
+      // Lúc này mới mở ứng dụng / đường dẫn mục tiêu nối tiếp và tự tắt popup nếu xuất hiện.
+      final cleanUrl = normalizeTargetUrlForPlatform(targetUrl, spec);
+      if (cleanUrl.isNotEmpty && !isCancelled()) {
+        onStatus?.call('$displayAppName đã xác nhận đang chạy — mở nối tiếp ${spec.displayName} ($cleanUrl)...');
+        await _runCommand(adbExe, [
+          '-s',
+          serial,
+          'shell',
+          'am',
+          'start',
+          '-a',
+          'android.intent.action.VIEW',
+          '-d',
+          shellQuote(cleanUrl),
+        ]);
+        await Future.delayed(
+          fastVerifyMode ? const Duration(milliseconds: 20) : Duration(seconds: spec.id == 'tiktok' ? 4 : 3),
+        );
+        if (!isCancelled()) {
+          await dismissBlockingPopupsViaBridge(
+            adbExe: adbExe,
+            serial: serial,
+            packageName: packageName,
+            expectedPlatformSpec: spec,
+            settleDelay: fastVerifyMode ? const Duration(milliseconds: 20) : const Duration(milliseconds: 900),
+            onStatus: onStatus,
+          );
+        }
+      }
+
+      if (broadcastAction != null && broadcastAction.trim().isNotEmpty) {
+        await Future.delayed(const Duration(milliseconds: 1200));
+        onStatus?.call('Đang gửi tín hiệu broadcast "${broadcastAction.trim()}" kích hoạt luồng...');
+        await triggerCustomBroadcast(
+          adbExe: adbExe,
+          serial: serial,
+          broadcastAction: broadcastAction.trim(),
+        );
+      }
+
+      final startedAt = DateTime.now();
+      final DateTime? hardDeadline =
+          isContinuous ? null : startedAt.add(Duration(seconds: effectiveDuration + 35));
+      SmartAutoClickerStatus? lastObserved = startStatus;
+      final supportsNativeUiBridge = await hasUiTreeBridgeInstalled(
+        adbExe: adbExe,
+        serial: serial,
+        packageName: packageName,
+      );
+      int cachedScreenWidth = 1080;
+      int cachedScreenHeight = 1920;
+      if (supportsNativeUiBridge) {
+        try {
+          final wmRes = await _runCommand(adbExe, ['-s', serial, 'shell', 'wm', 'size']);
+          final sizeMatch = RegExp(r'(\d+)\s*x\s*(\d+)').allMatches(wmRes.stdout.toString()).lastOrNull;
+          cachedScreenWidth = int.tryParse(sizeMatch?.group(1) ?? '') ?? 1080;
+          cachedScreenHeight = int.tryParse(sizeMatch?.group(2) ?? '') ?? 1920;
+        } catch (_) {}
+      }
+      final liveCommentService = liveCommentServiceOverride ??
+          SmartLiveCommentService(
+            commandRunner: _runCommand,
+            configService: _configService,
+          );
+      final liveScenarioBuilder = scenarioBuilderOverride ??
+          SmartScenarioBuilderService(clickerService: this);
+      final seenPostFingerprints = <String>{};
+      final previousLiveComments = <String>[];
+      int liveCommentsPosted = 0;
+      int liveSelfLearnsDone = 0;
+      int recoveryAttempts = 0;
+      int consecutiveNullPolls = 0;
+      bool deviceDisconnectedByUser = false;
+      String? lastMissedUiFingerprint;
+      DateTime nextLiveCommentAt = startedAt.add(liveCommentInitialDelay);
+      DateTime nextAdGuardAt = startedAt.add(adGuardInterval);
+      DateTime nextLiveSelfLearnCheckAt = startedAt.add(liveSelfLearnInterval);
+      final minRemainingSecForComment = liveCommentInitialDelay.inSeconds >= 5 ? 12 : 0;
+
+      // Nạp nóng (hot-reload) kịch bản vừa tự học bổ sung trực tiếp vào Người dẫn đường mà không đóng thiết bị hay khởi động lại app
+      Future<bool> hotReloadUpdatedScenario({
+        required String updatedZipPath,
+        required List<String> learnedLabels,
+      }) async {
+        if (isCancelled()) return false;
+        final remainingForReload = isContinuous
+            ? 0
+            : (effectiveDuration - DateTime.now().difference(startedAt).inSeconds);
+        if (!isContinuous && remainingForReload < 10) return false;
+        onStatus?.call(
+          'Đang nạp nóng kịch bản "$resolvedName" vừa tự học bổ sung (${learnedLabels.join(', ')})...',
+        );
+        try {
+          await stopScenario(adbExe: adbExe, serial: serial, packageName: packageName!);
+          final imp = await pushAndImportBackup(
+            adbExe: adbExe,
+            serial: serial,
+            packageName: packageName,
+            localZipPath: updatedZipPath,
+            onStatus: onStatus,
+          );
+          if (imp == null || !imp.ok) return false;
+          // Đặt effectiveScenarioId = null để RemoteControlManager luôn nạp phiên bản mới nhất (highest databaseId) theo resolvedName
+          effectiveScenarioId = null;
+          effectiveScenarioName = resolvedName;
+          final relaunch = await _startAndConfirmScenarioRunning(
+            adbExe: adbExe,
+            serial: serial,
+            packageName: packageName,
+            scenarioName: resolvedName,
+            scenarioType: resolvedType,
+            hideMenu: effectiveHideMenu,
+            durationSeconds: remainingForReload,
+            verifyTimeout: fastVerifyMode ? const Duration(seconds: 2) : const Duration(seconds: 10),
+            verifyPollDelay: fastVerifyMode ? const Duration(milliseconds: 30) : const Duration(milliseconds: 450),
+            verifyStabilizeDelay: fastVerifyMode ? const Duration(milliseconds: 20) : const Duration(milliseconds: 600),
+            isCancelled: isCancelled,
+            onStatus: onStatus,
+          );
+          if (relaunch.confirmed) {
+            liveSelfLearnsDone++;
+            lastMissedUiFingerprint = null;
+            onStatus?.call(
+              '$displayAppName đã tự học bổ sung & nạp nóng "$resolvedName" (${learnedLabels.join(', ')}) — tiếp tục chạy!',
+            );
+            return true;
+          }
+        } catch (_) {}
+        return false;
+      }
+
+      while (isContinuous || DateTime.now().isBefore(hardDeadline!)) {
+        if (isCancelled()) {
+          await stopScenario(adbExe: adbExe, serial: serial, packageName: packageName);
+          await logRunOutcome(
+            resolvedScenarioName: resolvedName,
+            status: 'cancelled',
+            summary: 'Đã hủy phiên chạy "$resolvedName" trên $serial.',
+          );
+          return SmartAutoClickerRunResult(
+            completed: false,
+            cancelled: true,
+            lastStatus: lastObserved,
+          );
+        }
+
+        final elapsedSec = DateTime.now().difference(startedAt).inSeconds;
+        final remainingSec = isContinuous ? 0 : (effectiveDuration - elapsedSec).clamp(0, effectiveDuration);
+        final liveTag = useLiveAiComment ? ' • AI đã bình luận $liveCommentsPosted bài' : '';
+        final learnTag = liveSelfLearnsDone > 0 ? ' • Tự học nóng $liveSelfLearnsDone lần' : '';
+        onStatus?.call(
+          isContinuous
+              ? '$displayAppName đang chạy liên tục "$resolvedName" ($resolvedType) — đã chạy ${elapsedSec}s$liveTag$learnTag (tự tắt bằng tay)...'
+              : '$displayAppName đang chạy "$resolvedName" ($resolvedType) — còn ${remainingSec}s$liveTag$learnTag...',
+        );
+
+        // Lớp bảo vệ chống kẹt định kỳ (0 token, ~15ms qua DUMP_UI_TREE):
+        // Tự phát hiện và thoát Form quảng cáo / nút Close (X) trên mọi phần mềm,
+        // đồng thời TỰ HỌC BỔ SUNG mẫu ảnh nút Close/X mới để lần sau Người dẫn đường bấm native 0ms!
+        if (supportsNativeUiBridge &&
+            !isCancelled() &&
+            !DateTime.now().isBefore(nextAdGuardAt)) {
+          nextAdGuardAt = DateTime.now().add(adGuardInterval);
+          String? pendingAdLearnZip;
+          List<String> pendingAdLearnLabels = const [];
+
+          await dismissBlockingPopupsViaBridge(
+            adbExe: adbExe,
+            serial: serial,
+            packageName: packageName,
+            expectedPlatformSpec: spec,
+            maxPasses: 3,
+            settleDelay: fastVerifyMode ? const Duration(milliseconds: 20) : const Duration(milliseconds: 900),
+            screenWidthOverride: cachedScreenWidth,
+            screenHeightOverride: cachedScreenHeight,
+            skipUiBridgeCheck: true,
+            swipePastAfterAdDismiss: true,
+            onBeforeDismissDetected: (enableLiveSelfLearning && liveSelfLearnsDone < maxLiveSelfLearnsPerRun)
+                ? (hit) async {
+                    final isLearnableCloseBtn = hit.isAdForm ||
+                        hit.reason == 'explicit_ad_close' ||
+                        hit.reason == 'generic_close_x_button' ||
+                        hit.reason == 'facebook_lead_ad_form';
+                    if (!isLearnableCloseBtn || pendingAdLearnZip != null) return;
+                    final learned = await liveScenarioBuilder.learnAndMergeLiveScreen(
+                      serial: serial,
+                      adbExe: adbExe,
+                      spec: spec,
+                      scenarioName: resolvedName,
+                      xmlContent: hit.xml,
+                      screenWidth: cachedScreenWidth,
+                      screenHeight: cachedScreenHeight,
+                      enabledActions: effectiveNativeActions,
+                      sampleComments: sampleComments,
+                      explicitPopupCandidate: (
+                        left: hit.left,
+                        top: hit.top,
+                        right: hit.right,
+                        bottom: hit.bottom,
+                        label: hit.label.isNotEmpty ? hit.label : 'Close/X',
+                        role: 'skip_ad',
+                      ),
+                      refreshInteractiveRoles: false,
+                      useAiGuidance: false,
+                      personaKey: personaKey,
+                      personaName: personaName,
+                      recordHistory: recordHistory,
+                      onStatus: onStatus,
+                    );
+                    if (learned.learned && learned.scenarioZipPath != null) {
+                      pendingAdLearnZip = learned.scenarioZipPath;
+                      pendingAdLearnLabels = learned.learnedLabels;
+                    }
+                  }
+                : null,
+            onStatus: onStatus,
+          );
+
+          if (pendingAdLearnZip != null && !isCancelled()) {
+            await hotReloadUpdatedScenario(
+              updatedZipPath: pendingAdLearnZip!,
+              learnedLabels: pendingAdLearnLabels,
+            );
+          }
+        }
+
+        // Cơ chế tự học khi phần mềm đổi giao diện / gặp màn hình lạ trong lúc đang chạy:
+        // Nếu 2 lượt kiểm tra liên tiếp đều thấy cùng nút tương tác (Like / Follow) chưa bấm vẫn nằm im
+        // -> chứng tỏ mẫu ảnh cũ không còn khớp giao diện mới -> tự chụp cắt mẫu mới & nạp nóng kịch bản!
+        final hasInteractiveVisualActions = effectiveNativeActions.contains('like') ||
+            effectiveNativeActions.contains('subscribe');
+        if (enableLiveSelfLearning &&
+            supportsNativeUiBridge &&
+            hasInteractiveVisualActions &&
+            liveSelfLearnsDone < maxLiveSelfLearnsPerRun &&
+            !isCancelled() &&
+            !DateTime.now().isBefore(nextLiveSelfLearnCheckAt)) {
+          nextLiveSelfLearnCheckAt = DateTime.now().add(liveSelfLearnInterval);
+          try {
+            final liveXml = await dumpUiTreeRemote(
+              adbExe: adbExe,
+              serial: serial,
+              packageName: packageName,
+            );
+            if (liveXml != null && liveXml.isNotEmpty && !isCancelled()) {
+              final analysis = SmartScenarioBuilderService.analyzeUiXml(
+                xmlContent: liveXml,
+                platformId: spec.id,
+                screenWidth: cachedScreenWidth,
+                screenHeight: cachedScreenHeight,
+              );
+              final missedCand = analysis.candidates.where((c) {
+                return (effectiveNativeActions.contains('like') && c.role == 'like') ||
+                    (effectiveNativeActions.contains('subscribe') && c.role == 'subscribe');
+              }).firstOrNull;
+              if (missedCand != null) {
+                final fp =
+                    '${missedCand.role}:${missedCand.left ~/ 24}:${missedCand.top ~/ 24}:${missedCand.label.toLowerCase()}';
+                if (lastMissedUiFingerprint == fp) {
+                  onStatus?.call(
+                    'Phát hiện giao diện ${spec.displayName} có nút "${missedCand.label}" chưa khớp mẫu cũ — đang tự học bổ sung trực tiếp...',
+                  );
+                  final adapted = await liveScenarioBuilder.learnAndMergeLiveScreen(
+                    serial: serial,
+                    adbExe: adbExe,
+                    spec: spec,
+                    scenarioName: resolvedName,
+                    xmlContent: liveXml,
+                    screenWidth: cachedScreenWidth,
+                    screenHeight: cachedScreenHeight,
+                    enabledActions: effectiveNativeActions,
+                    sampleComments: sampleComments,
+                    refreshInteractiveRoles: true,
+                    useAiGuidance: true,
+                    personaKey: personaKey,
+                    personaName: personaName,
+                    recordHistory: recordHistory,
+                    onStatus: onStatus,
+                  );
+                  if (adapted.learned && adapted.scenarioZipPath != null && !isCancelled()) {
+                    await hotReloadUpdatedScenario(
+                      updatedZipPath: adapted.scenarioZipPath!,
+                      learnedLabels: adapted.learnedLabels,
+                    );
+                  } else {
+                    lastMissedUiFingerprint = null;
+                  }
+                } else {
+                  lastMissedUiFingerprint = fp;
+                }
+              } else {
+                lastMissedUiFingerprint = null;
+              }
+            }
+          } catch (_) {}
+        }
+
+        // Chế độ kết hợp (Hybrid): định kỳ tạm dừng Người dẫn đường -> AI đọc bài viết/video thật trên màn hình -> bình luận tự nhiên -> tiếp tục chạy
+        final hasTimeForComment = isContinuous || remainingSec >= minRemainingSecForComment;
+        if (useLiveAiComment &&
+            !isCancelled() &&
+            !DateTime.now().isBefore(nextLiveCommentAt) &&
+            hasTimeForComment) {
+          nextLiveCommentAt = DateTime.now().add(liveCommentInterval);
+          bool pausedForComment = false;
+          try {
+            onStatus?.call('Đang tạm dừng $displayAppName để AI đọc bài viết/video và bình luận theo ngữ cảnh...');
+            final pauseStatus = await pauseScenario(
+              adbExe: adbExe,
+              serial: serial,
+              packageName: packageName,
+            );
+            pausedForComment = pauseStatus == null || pauseStatus.ok;
+            await Future.delayed(
+              liveCommentInitialDelay.inSeconds >= 5
+                  ? const Duration(milliseconds: 350)
+                  : const Duration(milliseconds: 20),
+            );
+            if (!isCancelled()) {
+              final attempt = await liveCommentService
+                  .executeLiveContextualCommentOnDevice(
+                    adbExe: adbExe,
+                    serial: serial,
+                    platformId: spec.id,
+                    scenarioName: resolvedName,
+                    personaKey: personaKey,
+                    personaName: personaName,
+                    personaDescription: personaDescription,
+                    styleHint: aiStyleHint,
+                    seenPostFingerprints: seenPostFingerprints,
+                    previousComments: previousLiveComments,
+                    recordHistory: recordHistory,
+                    clickerService: supportsNativeUiBridge ? this : null,
+                    clickerPackageName: supportsNativeUiBridge ? packageName : null,
+                    stepDelay: liveCommentInitialDelay.inSeconds >= 5
+                        ? const Duration(milliseconds: 900)
+                        : const Duration(milliseconds: 20),
+                    onStatus: onStatus,
+                  )
+                  .timeout(const Duration(seconds: 48));
+              if (attempt.commented) {
+                liveCommentsPosted++;
+                onStatus?.call(
+                  'AI vừa bình luận ngữ cảnh (#$liveCommentsPosted): "${attempt.commentText ?? ''}"',
+                );
+              } else if (attempt.skipOrErrorReason != null && attempt.skipOrErrorReason!.trim().isNotEmpty) {
+                onStatus?.call('AI bỏ qua bài hiện tại: ${attempt.skipOrErrorReason}');
+              }
+            }
+          } catch (e) {
+            onStatus?.call('Nhịp bình luận AI tạm bỏ qua: $e');
+          } finally {
+            final stillBeforeDeadline = isContinuous || DateTime.now().isBefore(hardDeadline!);
+            if (pausedForComment && !isCancelled() && stillBeforeDeadline) {
+              SmartAutoClickerStatus? resumed;
+              try {
+                resumed = await resumeScenario(
+                  adbExe: adbExe,
+                  serial: serial,
+                  packageName: packageName,
+                );
+              } catch (_) {}
+
+              // Tự khôi phục kịch bản nếu phiên bị Android ngắt tạm (vd: fallback uiautomator trên APK cũ),
+              // tuyệt đối không để phiên kết thúc sớm ở giây thứ 14 rồi đóng mất AVD!
+              final remainingAfter = isContinuous
+                  ? 0
+                  : (effectiveDuration - DateTime.now().difference(startedAt).inSeconds);
+              if ((resumed == null || !resumed.ok) && (isContinuous || remainingAfter >= 10) && !isCancelled()) {
+                onStatus?.call(
+                  isContinuous
+                      ? 'Đang tự khôi phục $displayAppName để tiếp tục chạy liên tục...'
+                      : 'Đang tự khôi phục $displayAppName để chạy tiếp ${remainingAfter}s còn lại...',
+                );
+                try {
+                  final readyAgain = await waitForAccessibilityReady(
+                    adbExe: adbExe,
+                    serial: serial,
+                    packageName: packageName,
+                    timeout: const Duration(seconds: 12),
+                  );
+                  if (readyAgain != null && readyAgain.accessibilityReady && !isCancelled()) {
+                    await startScenario(
+                      adbExe: adbExe,
+                      serial: serial,
+                      packageName: packageName,
+                      scenarioId: effectiveScenarioId,
+                      scenarioName: effectiveScenarioName.isNotEmpty ? effectiveScenarioName : null,
+                      scenarioType: scenarioType,
+                      autoPlay: true,
+                      hideMenu: effectiveHideMenu,
+                      durationSeconds: remainingAfter,
+                    );
+                  }
+                } catch (_) {}
+              }
+            }
+          }
+        }
+
+        await Future.delayed(pollInterval);
+
+        if (isCancelled()) {
+          await stopScenario(adbExe: adbExe, serial: serial, packageName: packageName);
+          await logRunOutcome(
+            resolvedScenarioName: resolvedName,
+            status: 'cancelled',
+            summary: 'Đã hủy phiên chạy "$resolvedName" trên $serial.',
+          );
+          return SmartAutoClickerRunResult(
+            completed: false,
+            cancelled: true,
+            lastStatus: lastObserved,
+          );
+        }
+
+        final polled = await getStatus(
+          adbExe: adbExe,
+          serial: serial,
+          packageName: packageName,
+        );
+        if (polled == null) {
+          if (isContinuous) {
+            consecutiveNullPolls++;
+            if (consecutiveNullPolls >= 3) {
+              try {
+                final stateRes = await _runCommand(adbExe, ['-s', serial, 'get-state']);
+                final stateOut = stateRes.stdout.toString().trim().toLowerCase();
+                if (stateRes.exitCode != 0 || !stateOut.contains('device')) {
+                  deviceDisconnectedByUser = true;
+                  break;
+                }
+              } catch (_) {
+                deviceDisconnectedByUser = true;
+                break;
+              }
+              consecutiveNullPolls = 0;
+            }
+          }
+        } else {
+          consecutiveNullPolls = 0;
+          lastObserved = polled;
+          if (polled.lastAction == 'AUTO_STOPPED') {
+            break;
+          }
+          if (isContinuous && polled.lastAction == 'STOP_SCENARIO') {
+            // Người dùng đã chủ động dừng bằng tay
+            break;
+          }
+          if (!polled.scenarioLoaded && !polled.isDetecting) {
+            if (isContinuous && polled.accessibilityReady) {
+              // Dịch vụ Accessibility vẫn sống nhưng kịch bản đã tắt -> người dùng tự tắt bằng tay trên thiết bị
+              break;
+            }
+            final remainingNow = isContinuous
+                ? 0
+                : (effectiveDuration - DateTime.now().difference(startedAt).inSeconds);
+            if (resolvedType != 'dumb' &&
+                (isContinuous || remainingNow >= 15) &&
+                recoveryAttempts < 2 &&
+                !isCancelled()) {
+              recoveryAttempts++;
+              onStatus?.call(
+                isContinuous
+                    ? '$displayAppName vừa bị ngắt tạm, đang tự khởi chạy lại chế độ liên tục...'
+                    : '$displayAppName vừa bị ngắt tạm, đang tự khởi chạy lại ${remainingNow}s còn lại...',
+              );
+              try {
+                final readyAgain = await waitForAccessibilityReady(
+                  adbExe: adbExe,
+                  serial: serial,
+                  packageName: packageName,
+                  timeout: const Duration(seconds: 12),
+                );
+                if (readyAgain != null && readyAgain.accessibilityReady && !isCancelled()) {
+                  final restarted = await startScenario(
+                    adbExe: adbExe,
+                    serial: serial,
+                    packageName: packageName,
+                    scenarioId: effectiveScenarioId,
+                    scenarioName: effectiveScenarioName.isNotEmpty ? effectiveScenarioName : null,
+                    scenarioType: scenarioType,
+                    autoPlay: true,
+                    hideMenu: effectiveHideMenu,
+                    durationSeconds: remainingNow,
+                  );
+                  if (restarted != null && restarted.ok) {
+                    continue;
+                  }
+                }
+              } catch (_) {}
+            }
+            break;
+          }
+          // Kịch bản Dumb hữu hạn (có số lần lặp cố định) chạy xong tự dừng trước khi hết duration
+          if (resolvedType == 'dumb' && elapsedSec >= 3 && !polled.isDetecting) {
+            break;
+          }
+          if (polled.error != null && polled.error!.isNotEmpty) {
+            final err = _formatRemoteError(polled.error!);
+            await stopScenario(adbExe: adbExe, serial: serial, packageName: packageName);
+            await logRunOutcome(
+              resolvedScenarioName: resolvedName,
+              status: 'failed',
+              summary: err,
+            );
+            return SmartAutoClickerRunResult(
+              completed: false,
+              failureReason: err,
+              lastStatus: polled,
+            );
+          }
+        }
+
+        if (!isContinuous && elapsedSec >= effectiveDuration) {
+          break;
+        }
+      }
+
+      // Đảm bảo dừng gọn gàng và đóng lớp phủ sau khi hoàn tất (trừ khi người dùng đã tự tắt thiết bị)
+      if (!deviceDisconnectedByUser) {
+        await stopScenario(adbExe: adbExe, serial: serial, packageName: packageName);
+      }
+
+      final totalElapsed = DateTime.now().difference(startedAt).inSeconds;
+      final selfLearnNote =
+          liveSelfLearnsDone > 0 ? '; đã tự học bổ sung & nạp nóng $liveSelfLearnsDone lần' : '';
+      final evidence = isContinuous
+          ? (useLiveAiComment
+              ? '$displayAppName đã chạy liên tục "$resolvedName" ($resolvedType) trên $serial trong ${totalElapsed}s cho tới khi dừng bằng tay; AI đã đọc và bình luận ngữ cảnh $liveCommentsPosted bài viết$selfLearnNote.'
+              : '$displayAppName đã chạy liên tục "$resolvedName" ($resolvedType) trên $serial trong ${totalElapsed}s cho tới khi dừng bằng tay$selfLearnNote.')
+          : (useLiveAiComment
+              ? '$displayAppName đã chạy xong "$resolvedName" ($resolvedType) trên $serial trong ${totalElapsed}s; AI đã đọc và bình luận ngữ cảnh $liveCommentsPosted bài viết$selfLearnNote.'
+              : '$displayAppName đã chạy xong "$resolvedName" ($resolvedType) trên $serial trong ${totalElapsed}s$selfLearnNote.');
+      await logRunOutcome(
+        resolvedScenarioName: resolvedName,
+        status: 'success',
+        summary: evidence,
+      );
+      return SmartAutoClickerRunResult(
+        completed: true,
+        evidence: evidence,
+        lastStatus: lastObserved,
+      );
+    } catch (e) {
+      if (packageName != null) {
+        try {
+          await stopScenario(adbExe: adbExe, serial: serial, packageName: packageName);
+        } catch (_) {}
+      }
+      return SmartAutoClickerRunResult(
+        completed: false,
+        failureReason: e.toString(),
+      );
+    }
+  }
+
+  static String _formatRemoteError(String code) {
+    final upper = code.toUpperCase();
+    if (upper.contains('ACCESSIBILITY_SERVICE_NOT_RUNNING')) {
+      return 'Dịch vụ Accessibility của $displayAppName chưa được bật trên thiết bị.';
+    }
+    if (upper.contains('OVERLAY_PERMISSION_DENIED')) {
+      return '$displayAppName chưa được cấp quyền hiển thị trên ứng dụng khác (SYSTEM_ALERT_WINDOW).';
+    }
+    if (upper.contains('MEDIA_PROJECTION_DENIED')) {
+      return 'Thiết bị từ chối quyền quay màn hình (MediaProjection) cho kịch bản Smart.';
+    }
+    if (upper.contains('SCENARIO_NOT_FOUND')) {
+      return 'Không tìm thấy kịch bản $displayAppName khớp trên thiết bị ($code).';
+    }
+    if (upper.contains('ERROR_OCR_MODEL_NOT_FOUND')) {
+      return 'Kịch bản sử dụng nhận diện chữ (OCR) nhưng thiết bị chưa tải gói model OCR tương ứng.';
+    }
+    if (upper.contains('START_TIMEOUT')) {
+      return '$displayAppName không phản hồi lệnh khởi chạy kịch bản quá thời gian chờ.';
+    }
+    return 'Lỗi $displayAppName: $code';
+  }
+
+  /// Tự động cài APK (nếu chưa có Remote Bridge), cấp đủ quyền ADB và tự khởi chạy kịch bản Smart trên AVD/Android vừa mở.
+  /// Không bao giờ ném ngoại lệ ra ngoài để tránh làm gián đoạn quá trình khởi chạy thiết bị.
+  Future<SmartAutoClickerAutoStartResult> provisionAndAutoStartOnDevice({
+    required String serial,
+    String? adbExeOverride,
+    String? apkPathOverride,
+    bool autoStartScenario = true,
+    bool autoLearnIfMissing = true,
+    String? scenarioName,
+    String? backupZipPath,
+    String? targetAppOrUrl,
+    bool hideMenu = false,
+    String? personaKey,
+    String? personaName,
+    Duration verifyTimeout = const Duration(seconds: 10),
+    Duration verifyPollDelay = const Duration(milliseconds: 450),
+    Duration verifyStabilizeDelay = const Duration(milliseconds: 600),
+    void Function(String status)? onStatus,
+  }) async {
+    final hasExplicitHint = (scenarioName != null && scenarioName.trim().isNotEmpty) ||
+        (targetAppOrUrl != null && targetAppOrUrl.trim().isNotEmpty);
+    final spec = hasExplicitHint
+        ? SocialPlatformSpec.resolve(
+            platformOrHint: '${scenarioName ?? ''} ${targetAppOrUrl ?? ''}',
+            packageName: targetAppOrUrl,
+          )
+        : SocialPlatformSpec.facebook;
+    try {
+      final adbExe = (adbExeOverride != null && adbExeOverride.trim().isNotEmpty)
+          ? adbExeOverride.trim()
+          : await _adbManager.resolveAdbPath();
+
+      final pkg = await ensureInstalled(
+        adbExe: adbExe,
+        serial: serial,
+        apkPathOverride: apkPathOverride,
+        onStatus: onStatus,
+      );
+
+      await grantAllPermissions(
+        adbExe: adbExe,
+        serial: serial,
+        packageName: pkg,
+        onStatus: onStatus,
+      );
+
+      final readyStatus = await waitForAccessibilityReady(
+        adbExe: adbExe,
+        serial: serial,
+        packageName: pkg,
+        timeout: const Duration(seconds: 18),
+      );
+      if (readyStatus == null || !readyStatus.accessibilityReady) {
+        return SmartAutoClickerAutoStartResult(
+          provisioned: true,
+          started: false,
+          packageName: pkg,
+          error: 'AccessibilityService của $displayAppName chưa kết nối kịp trên $serial.',
+        );
+      }
+
+      if (!autoStartScenario) {
+        return SmartAutoClickerAutoStartResult(
+          provisioned: true,
+          started: false,
+          packageName: pkg,
+        );
+      }
+
+      final listed = await listScenarios(adbExe: adbExe, serial: serial, packageName: pkg);
+      var existingScenarios = listed?.scenarios ?? const <SmartAutoClickerScenario>[];
+      String effectiveName = scenarioName?.trim() ?? '';
+
+      bool hasTargetOnDevice() {
+        if (effectiveName.isEmpty) {
+          return existingScenarios.any((s) => s.isSmart);
+        }
+        return existingScenarios.any(
+          (s) => s.name.toLowerCase() == effectiveName.toLowerCase(),
+        );
+      }
+
+      // 1. Ưu tiên tệp .zip riêng của nhân vật -> kho tri thức đã học trong SQLite -> tệp mẫu fb_smart_like.zip
+      final explicitZip = backupZipPath?.trim() ?? '';
+      String learnedZip = '';
+      if (explicitZip.isEmpty && !hasTargetOnDevice()) {
+        try {
+          final learned = await DatabaseService().findBestClickerKnowledge(
+            scenarioName: effectiveName.isNotEmpty ? effectiveName : null,
+            platform: spec.id,
+            packageName: targetAppOrUrl,
+          );
+          if (learned != null && File(learned.scenarioZipPath).existsSync()) {
+            learnedZip = learned.scenarioZipPath;
+            effectiveName = learned.scenarioName;
+          }
+        } catch (_) {}
+      }
+
+      final fallbackZip = (spec.id == 'facebook') ? (resolveDefaultScenarioZipPath() ?? '') : '';
+      final zipToImport = (explicitZip.isNotEmpty && File(explicitZip).existsSync())
+          ? explicitZip
+          : (learnedZip.isNotEmpty
+              ? learnedZip
+              : ((!hasTargetOnDevice() && fallbackZip.isNotEmpty) ? fallbackZip : ''));
+
+      if (zipToImport.isNotEmpty && (!hasTargetOnDevice() || explicitZip.isNotEmpty)) {
+        final imported = await pushAndImportBackup(
+          adbExe: adbExe,
+          serial: serial,
+          packageName: pkg,
+          localZipPath: zipToImport,
+          onStatus: onStatus,
+        );
+        if (imported != null && imported.ok && imported.scenarios.isNotEmpty) {
+          existingScenarios = imported.scenarios;
+        }
+      }
+
+      // 2. Nếu vẫn chưa có kịch bản phù hợp cho phần mềm mục tiêu (vd: TikTok, YouTube, Instagram...) -> TỰ HỌC GIAO DIỆN NGAY TRÊN AVD!
+      if (!hasTargetOnDevice() && autoLearnIfMissing) {
+        onStatus?.call('Chưa có kịch bản cho ${spec.displayName} — đang tự học giao diện và tạo kịch bản Smart...');
+        final builder = SmartScenarioBuilderService(clickerService: this);
+        final learnedRes = await builder.learnAndBuildScenario(
+          serial: serial,
+          platform: spec.id,
+          explicitPackage: (targetAppOrUrl != null &&
+                  targetAppOrUrl.trim().isNotEmpty &&
+                  !targetAppOrUrl.trim().startsWith('http'))
+              ? targetAppOrUrl.trim()
+              : null,
+          customScenarioName: effectiveName.isNotEmpty ? effectiveName : spec.defaultScenarioName,
+          personaKey: personaKey,
+          personaName: personaName,
+          adbExeOverride: adbExe,
+          autoImportToDevice: true,
+          onStatus: onStatus,
+        );
+        if (learnedRes.success && learnedRes.knowledge != null) {
+          effectiveName = learnedRes.knowledge!.scenarioName;
+          // Thu gọn app mẫu vừa học về HOME để Smart-AutoClicker luôn được bật lên TRƯỚC ứng dụng mục tiêu
+          await _runCommand(adbExe, ['-s', serial, 'shell', 'input', 'keyevent', '3']);
+          await waitForAccessibilityReady(
+            adbExe: adbExe,
+            serial: serial,
+            packageName: pkg,
+            timeout: const Duration(seconds: 12),
+          );
+          final refreshed = await listScenarios(adbExe: adbExe, serial: serial, packageName: pkg);
+          existingScenarios = refreshed?.scenarios ?? existingScenarios;
+        }
+      }
+
+      if (effectiveName.isEmpty) {
+        final smarts = existingScenarios.where((s) => s.isSmart).toList()
+          ..sort((a, b) => b.id.compareTo(a.id));
+        if (smarts.isNotEmpty) {
+          effectiveName = smarts.first.name;
+        } else if (existingScenarios.isNotEmpty) {
+          final sorted = List<SmartAutoClickerScenario>.from(existingScenarios)
+            ..sort((a, b) => b.id.compareTo(a.id));
+          effectiveName = sorted.first.name;
+        }
+      }
+
+      if (effectiveName.isEmpty) {
+        return SmartAutoClickerAutoStartResult(
+          provisioned: true,
+          started: false,
+          packageName: pkg,
+          error: 'Đã cài & cấp quyền $displayAppName nhưng thiết bị $serial chưa có kịch bản nào để tự chạy.',
+        );
+      }
+
+      // Quy tắc: Cấp sẵn quyền thông báo -> CHẠY SMART-AUTOCLICKER TRƯỚC -> rồi mới mở ứng dụng/URL mục tiêu sau -> tự tắt popup nếu có
+      await preGrantSocialAppNotifications(
+        adbExe: adbExe,
+        serial: serial,
+        spec: spec,
+      );
+
+      final rawTarget = normalizeTargetUrlForPlatform(targetAppOrUrl, spec);
+      final effectiveTarget = rawTarget.isNotEmpty
+          ? rawTarget
+          : (spec.candidatePackages.isNotEmpty ? spec.candidatePackages.first : '');
+
+      onStatus?.call('Đang tự động khởi chạy và xác minh $displayAppName "$effectiveName" trên $serial trước...');
+      final launchCheck = await _startAndConfirmScenarioRunning(
+        adbExe: adbExe,
+        serial: serial,
+        packageName: pkg,
+        scenarioName: effectiveName,
+        scenarioType: 'smart',
+        hideMenu: hideMenu,
+        durationSeconds: 0,
+        verifyTimeout: verifyTimeout,
+        verifyPollDelay: verifyPollDelay,
+        verifyStabilizeDelay: verifyStabilizeDelay,
+        onStatus: onStatus,
+      );
+
+      final started = launchCheck.status;
+      if (!launchCheck.confirmed || started == null) {
+        final err = launchCheck.error ?? _formatRemoteError(started?.error ?? 'START_TIMEOUT');
+        try {
+          await DatabaseService().insertClickerActivityLog(ClickerActivityLog(
+            personaKey: personaKey,
+            personaName: personaName,
+            deviceSerial: serial,
+            platform: spec.id,
+            packageName: effectiveTarget,
+            scenarioName: effectiveName,
+            actionType: 'auto_run',
+            status: 'failed',
+            summary: 'Tự khởi chạy "$effectiveName" trên $serial thất bại: $err',
+          ));
+        } catch (_) {}
+        return SmartAutoClickerAutoStartResult(
+          provisioned: true,
+          started: false,
+          packageName: pkg,
+          scenarioName: effectiveName,
+          error: err,
+        );
+      }
+
+      // CHỐT BẮT BUỘC: Chỉ mở ứng dụng / URL nối tiếp SAU KHI Smart-AutoClicker đã xác nhận đang chạy nhận diện!
+      if (effectiveTarget.isNotEmpty) {
+        onStatus?.call('$displayAppName đã xác nhận đang chạy — mở nối tiếp $effectiveTarget trên $serial...');
+        if (effectiveTarget.startsWith('http://') || effectiveTarget.startsWith('https://')) {
+          await _runCommand(adbExe, [
+            '-s',
+            serial,
+            'shell',
+            'am',
+            'start',
+            '-a',
+            'android.intent.action.VIEW',
+            '-d',
+            shellQuote(effectiveTarget),
+          ]);
+        } else {
+          await _runCommand(adbExe, [
+            '-s',
+            serial,
+            'shell',
+            'monkey',
+            '-p',
+            effectiveTarget,
+            '-c',
+            'android.intent.category.LAUNCHER',
+            '1',
+          ]);
+        }
+        await Future.delayed(
+          verifyPollDelay < const Duration(milliseconds: 100)
+              ? const Duration(milliseconds: 20)
+              : const Duration(seconds: 3),
+        );
+        await dismissBlockingPopupsViaBridge(
+          adbExe: adbExe,
+          serial: serial,
+          packageName: pkg,
+          expectedPlatformSpec: spec,
+          settleDelay: verifyPollDelay < const Duration(milliseconds: 100)
+              ? const Duration(milliseconds: 20)
+              : const Duration(milliseconds: 900),
+          onStatus: onStatus,
+        );
+        // Xác minh nhanh sau khi ứng dụng mục tiêu mở lên rằng Smart-AutoClicker vẫn đang chạy nhận diện
+        final postAppStatus = await getStatus(
+          adbExe: adbExe,
+          serial: serial,
+          packageName: pkg,
+        );
+        if (postAppStatus != null && !isScenarioConfirmedRunning(postAppStatus, scenarioType: 'smart')) {
+          if (postAppStatus.accessibilityReady && postAppStatus.scenarioLoaded && !postAppStatus.isDetecting) {
+            await resumeScenario(adbExe: adbExe, serial: serial, packageName: pkg);
+          } else {
+            onStatus?.call('Phát hiện $displayAppName tạm gián đoạn sau khi mở ứng dụng, đang khôi phục lại...');
+            await _startAndConfirmScenarioRunning(
+              adbExe: adbExe,
+              serial: serial,
+              packageName: pkg,
+              scenarioName: effectiveName,
+              scenarioType: 'smart',
+              hideMenu: hideMenu,
+              durationSeconds: 0,
+              verifyTimeout: verifyTimeout,
+              verifyPollDelay: verifyPollDelay,
+              verifyStabilizeDelay: verifyStabilizeDelay,
+              onStatus: onStatus,
+            );
+          }
+        }
+      }
+
+      final activeName = started.activeScenarioName ?? effectiveName;
+      try {
+        await DatabaseService().insertClickerActivityLog(ClickerActivityLog(
+          personaKey: personaKey,
+          personaName: personaName,
+          deviceSerial: serial,
+          platform: spec.id,
+          packageName: effectiveTarget,
+          scenarioName: activeName,
+          actionType: 'auto_run',
+          status: 'success',
+          summary: 'Đã tự động khởi chạy kịch bản "$activeName" (${spec.displayName}) trên $serial.',
+        ));
+        await DatabaseService().recordClickerKnowledgeUsage(
+          scenarioName: activeName,
+          platform: spec.id,
+          success: true,
+        );
+      } catch (_) {}
+
+      return SmartAutoClickerAutoStartResult(
+        provisioned: true,
+        started: true,
+        packageName: pkg,
+        scenarioName: activeName,
+      );
+    } catch (e) {
+      return SmartAutoClickerAutoStartResult(
+        provisioned: false,
+        started: false,
+        error: e.toString(),
+      );
+    }
+  }
+
+  /// Gửi lệnh dừng Smart-AutoClicker an toàn trước khi tắt AVD / ngắt thiết bị.
+  Future<void> stopScenarioBestEffort({
+    required String serial,
+    String? adbExeOverride,
+  }) async {
+    try {
+      final adbExe = (adbExeOverride != null && adbExeOverride.trim().isNotEmpty)
+          ? adbExeOverride.trim()
+          : await _adbManager.resolveAdbPath();
+      final pkg = await detectInstalledPackage(adbExe: adbExe, serial: serial);
+      if (pkg == null) return;
+      await stopScenario(adbExe: adbExe, serial: serial, packageName: pkg)
+          .timeout(const Duration(seconds: 2));
+    } catch (_) {}
+  }
+}

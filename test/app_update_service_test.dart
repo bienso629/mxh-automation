@@ -1,0 +1,368 @@
+import 'dart:convert';
+import 'dart:io';
+import 'package:crypto/crypto.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:agent_mxh_auto/core/services/app_update_service.dart';
+
+void main() {
+  group('AppUpdateService - Google Drive URL & HTML Parsing', () {
+    test('extractGoogleDriveFolderId hỗ trợ URL chuẩn của người dùng, tham số ?id= và ID thô', () {
+      expect(
+        AppUpdateService.extractGoogleDriveFolderId(
+          'https://drive.google.com/drive/folders/1-q0TufuSBqKLPPz8vj8kfHrXSjB8_Sng?usp=sharing',
+        ),
+        '1-q0TufuSBqKLPPz8vj8kfHrXSjB8_Sng',
+      );
+      expect(
+        AppUpdateService.extractGoogleDriveFolderId(
+          'https://drive.google.com/embeddedfolderview?id=1-q0TufuSBqKLPPz8vj8kfHrXSjB8_Sng#list',
+        ),
+        '1-q0TufuSBqKLPPz8vj8kfHrXSjB8_Sng',
+      );
+      expect(
+        AppUpdateService.extractGoogleDriveFolderId('1-q0TufuSBqKLPPz8vj8kfHrXSjB8_Sng'),
+        '1-q0TufuSBqKLPPz8vj8kfHrXSjB8_Sng',
+      );
+      expect(AppUpdateService.extractGoogleDriveFolderId('https://example.com/nope'), isNull);
+      expect(AppUpdateService.extractGoogleDriveFolderId(''), isNull);
+    });
+
+    test('parseGoogleDriveEmbeddedFolderHtml đọc chính xác danh sách tệp trong flip-entries', () {
+      const sampleHtml = '''
+      <div class="flip-entries">
+        <div class="flip-entry" id="entry-1AbCdEfGhIjKlMnOpQr">
+          <div class="flip-entry-info">
+            <a href="https://drive.google.com/file/d/1AbCdEfGhIjKlMnOpQr/view?usp=drive_web">
+              <div class="flip-entry-title">version.json</div>
+            </a>
+          </div>
+        </div>
+        <div class="flip-entry" id="entry-2XyZaBcDeFgHiJkLmNo">
+          <div class="flip-entry-info">
+            <a href="https://drive.google.com/file/d/2XyZaBcDeFgHiJkLmNo/view?usp=drive_web">
+              <div class="flip-entry-title">MXH-Tu-Dong-Setup-x64-1.4.0.exe</div>
+            </a>
+          </div>
+        </div>
+        <div class="flip-entry" id="entry-3MnOpQrStUvWxYzAbCd">
+          <div class="flip-entry-info">
+            <a href="https://drive.google.com/file/d/3MnOpQrStUvWxYzAbCd/view?usp=drive_web">
+              <div class="flip-entry-title">mxh-tu-dong_1.4.0_amd64.deb</div>
+            </a>
+          </div>
+        </div>
+      </div>
+      ''';
+
+      final files = AppUpdateService.parseGoogleDriveEmbeddedFolderHtml(sampleHtml);
+      expect(files.length, 3);
+      expect(files[0].fileId, '1AbCdEfGhIjKlMnOpQr');
+      expect(files[0].name, 'version.json');
+      expect(files[1].fileId, '2XyZaBcDeFgHiJkLmNo');
+      expect(files[1].name, 'MXH-Tu-Dong-Setup-x64-1.4.0.exe');
+      expect(files[2].fileId, '3MnOpQrStUvWxYzAbCd');
+      expect(files[2].name, 'mxh-tu-dong_1.4.0_amd64.deb');
+    });
+
+    test('compareVersions & extractVersionFromFileName xử lý đúng SemVer và buildNumber', () {
+      expect(AppUpdateService.compareVersions('1.4.0', '1.3.0'), greaterThan(0));
+      expect(AppUpdateService.compareVersions('1.10.0', '1.3.9'), greaterThan(0));
+      expect(AppUpdateService.compareVersions('v1.3.0', '1.3.0'), 0);
+      expect(AppUpdateService.compareVersions('1.3.0', '1.3.0', buildA: 4, buildB: 3), greaterThan(0));
+      expect(AppUpdateService.compareVersions('1.2.9', '1.3.0'), lessThan(0));
+
+      final vDeb = AppUpdateService.extractVersionFromFileName('mxh-tu-dong_1.4.2_amd64.deb');
+      expect(vDeb?.version, '1.4.2');
+
+      final vExe = AppUpdateService.extractVersionFromFileName('MXH-Tu-Dong-Setup-x64-2.0.1.exe');
+      expect(vExe?.version, '2.0.1');
+
+      final vWithBuild = AppUpdateService.extractVersionFromFileName('dien_vien_mxh_v1.5.0+12_linux.tar.gz');
+      expect(vWithBuild?.version, '1.5.0');
+      expect(vWithBuild?.buildNumber, 12);
+    });
+  });
+
+  group('AppUpdateService - checkForUpdate (Manifest & Direct Filename Fallback)', () {
+    const folderId = AppUpdateService.defaultDriveFolderId;
+    const embeddedUrl = 'https://drive.google.com/embeddedfolderview?id=$folderId#list';
+
+    test('Mode 1: đọc version.json -> chọn đúng gói Windows .exe hoặc Linux .deb kèm SHA-256', () async {
+      const folderHtml = '''
+      <div class="flip-entries">
+        <div class="flip-entry" id="entry-FILE_MANIFEST_00001"><div class="flip-entry-title">version.json</div></div>
+        <div class="flip-entry" id="entry-FILE_WIN_SETUP_0002"><div class="flip-entry-title">MXH-Tu-Dong-Setup-x64-1.4.0.exe</div></div>
+        <div class="flip-entry" id="entry-FILE_WIN_ZIP_000003"><div class="flip-entry-title">MXH-Tu-Dong-Portable-Windows-x64-1.4.0.zip</div></div>
+        <div class="flip-entry" id="entry-FILE_LIN_DEB_000004"><div class="flip-entry-title">mxh-tu-dong_1.4.0_amd64.deb</div></div>
+        <div class="flip-entry" id="entry-FILE_LIN_TAR_000005"><div class="flip-entry-title">mxh-tu-dong_1.4.0_linux_x64.tar.gz</div></div>
+      </div>
+      ''';
+
+      final manifestJson = jsonEncode({
+        'version': '1.4.0',
+        'buildNumber': 4,
+        'releaseDate': '2026-12-08',
+        'mandatory': true,
+        'notes': '- Hỗ trợ tự cập nhật từ Google Drive\n- Tối ưu Người dẫn đường',
+        'assets': {
+          'windows_setup': {
+            'fileName': 'MXH-Tu-Dong-Setup-x64-1.4.0.exe',
+            'sha256': 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+          },
+          'windows_portable': {
+            'fileName': 'MXH-Tu-Dong-Portable-Windows-x64-1.4.0.zip',
+            'sha256': 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb',
+          },
+          'linux_deb': {
+            'fileName': 'mxh-tu-dong_1.4.0_amd64.deb',
+            'sha256': 'cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc',
+          },
+        },
+      });
+
+      final service = AppUpdateService.forTest(
+        textFetcherOverride: (uri) async {
+          if (uri.toString() == embeddedUrl) {
+            return (statusCode: 200, body: folderHtml, headers: <String, String>{});
+          }
+          if (uri.toString().contains('FILE_MANIFEST_00001')) {
+            return (statusCode: 200, body: manifestJson, headers: <String, String>{});
+          }
+          return (statusCode: 404, body: 'not found', headers: <String, String>{});
+        },
+      );
+
+      final winRes = await service.checkForUpdate(
+        folderUrlOverride: AppUpdateService.defaultDriveFolderUrl,
+        currentVersionOverride: '1.3.0',
+        currentBuildOverride: 3,
+        targetPlatformOverride: 'windows',
+      );
+      expect(winRes.error, isNull);
+      expect(winRes.hasUpdate, isTrue);
+      expect(winRes.detectedFromManifest, isTrue);
+      expect(winRes.latestVersion, '1.4.0');
+      expect(winRes.latestBuildNumber, 4);
+      expect(winRes.mandatory, isTrue);
+      expect(winRes.assetFileName, 'MXH-Tu-Dong-Setup-x64-1.4.0.exe');
+      expect(winRes.assetFileId, 'FILE_WIN_SETUP_0002');
+      expect(winRes.packageKind, 'windows_setup');
+      expect(winRes.expectedSha256, 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa');
+
+      final linuxRes = await service.checkForUpdate(
+        folderUrlOverride: AppUpdateService.defaultDriveFolderUrl,
+        currentVersionOverride: '1.3.0',
+        currentBuildOverride: 3,
+        targetPlatformOverride: 'linux',
+      );
+      expect(linuxRes.hasUpdate, isTrue);
+      expect(linuxRes.assetFileName, 'mxh-tu-dong_1.4.0_amd64.deb');
+      expect(linuxRes.assetFileId, 'FILE_LIN_DEB_000004');
+      expect(linuxRes.packageKind, 'linux_deb');
+      expect(linuxRes.expectedSha256, 'cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc');
+
+      // Đã ở bản mới nhất hoặc mới hơn -> hasUpdate == false
+      final upToDate = await service.checkForUpdate(
+        folderUrlOverride: AppUpdateService.defaultDriveFolderUrl,
+        currentVersionOverride: '1.4.0',
+        currentBuildOverride: 4,
+        targetPlatformOverride: 'linux',
+      );
+      expect(upToDate.hasUpdate, isFalse);
+      expect(upToDate.error, isNull);
+    });
+
+    test('Mode 2: không có version.json -> tự quét tên tệp SemVer cao nhất theo HĐH', () async {
+      const folderHtml = '''
+      <div class="flip-entries">
+        <div class="flip-entry" id="entry-OLD_LIN_0000000001"><div class="flip-entry-title">mxh-tu-dong_1.3.1_amd64.deb</div></div>
+        <div class="flip-entry" id="entry-NEW_LIN_TAR_000002"><div class="flip-entry-title">mxh-tu-dong_1.5.0_linux_x64.tar.gz</div></div>
+        <div class="flip-entry" id="entry-NEW_LIN_DEB_000003"><div class="flip-entry-title">mxh-tu-dong_1.5.0_amd64.deb</div></div>
+        <div class="flip-entry" id="entry-NEW_WIN_ZIP_000004"><div class="flip-entry-title">MXH-Tu-Dong-Portable-Windows-x64-1.5.2.zip</div></div>
+      </div>
+      ''';
+
+      final service = AppUpdateService.forTest(
+        textFetcherOverride: (uri) async => (statusCode: 200, body: folderHtml, headers: <String, String>{}),
+      );
+
+      final linuxRes = await service.checkForUpdate(
+        folderUrlOverride: AppUpdateService.defaultDriveFolderUrl,
+        currentVersionOverride: '1.3.0',
+        currentBuildOverride: 3,
+        targetPlatformOverride: 'linux',
+      );
+      expect(linuxRes.hasUpdate, isTrue);
+      expect(linuxRes.detectedFromManifest, isFalse);
+      expect(linuxRes.latestVersion, '1.5.0');
+      expect(linuxRes.assetFileName, 'mxh-tu-dong_1.5.0_amd64.deb');
+      expect(linuxRes.packageKind, 'linux_deb');
+
+      final winRes = await service.checkForUpdate(
+        folderUrlOverride: AppUpdateService.defaultDriveFolderUrl,
+        currentVersionOverride: '1.3.0',
+        currentBuildOverride: 3,
+        targetPlatformOverride: 'windows',
+      );
+      expect(winRes.hasUpdate, isTrue);
+      expect(winRes.latestVersion, '1.5.2');
+      expect(winRes.assetFileName, 'MXH-Tu-Dong-Portable-Windows-x64-1.5.2.zip');
+      expect(winRes.packageKind, 'windows_portable');
+    });
+
+    test('Thư mục Google Drive trống trả về isEmptyFolder = true và không báo lỗi', () async {
+      final service = AppUpdateService.forTest(
+        textFetcherOverride: (uri) async => (
+          statusCode: 200,
+          body: '<html><body><div class="flip-entries"></div></body></html>',
+          headers: <String, String>{},
+        ),
+      );
+
+      final res = await service.checkForUpdate(
+        folderUrlOverride: AppUpdateService.defaultDriveFolderUrl,
+        currentVersionOverride: '1.3.0',
+        currentBuildOverride: 3,
+        targetPlatformOverride: 'linux',
+      );
+      expect(res.hasUpdate, isFalse);
+      expect(res.isEmptyFolder, isTrue);
+      expect(res.error, isNull);
+    });
+  });
+
+  group('AppUpdateService - Google Drive Virus Scan Bypass & Streaming Download', () {
+    test('extractGoogleDriveVirusConfirmUri và verifyDownloadedPackageMagicBytes hoạt động chính xác', () {
+      const virusHtml = '''
+      <html><body>
+      <form id="download-form" action="https://drive.usercontent.google.com/download" method="get">
+        <input type="hidden" name="id" value="1FileIdTest12345">
+        <input type="hidden" name="export" value="download">
+        <input type="hidden" name="confirm" value="t">
+        <input type="hidden" name="uuid" value="abcd-1234-efgh">
+      </form>
+      </body></html>
+      ''';
+
+      final uri = AppUpdateService.extractGoogleDriveVirusConfirmUri(
+        virusHtml,
+        Uri.parse('https://drive.google.com/uc?id=1FileIdTest12345'),
+      );
+      expect(uri, isNotNull);
+      expect(uri!.host, 'drive.usercontent.google.com');
+      expect(uri.queryParameters['id'], '1FileIdTest12345');
+      expect(uri.queryParameters['confirm'], 't');
+      expect(uri.queryParameters['uuid'], 'abcd-1234-efgh');
+
+      expect(AppUpdateService.verifyDownloadedPackageMagicBytes('app.exe', [0x4D, 0x5A, 0x90, 0x00]), isTrue);
+      expect(AppUpdateService.verifyDownloadedPackageMagicBytes('app.zip', [0x50, 0x4B, 0x03, 0x04]), isTrue);
+      expect(AppUpdateService.verifyDownloadedPackageMagicBytes('app.tar.gz', [0x1F, 0x8B, 0x08, 0x00]), isTrue);
+      expect(
+        AppUpdateService.verifyDownloadedPackageMagicBytes('app.deb', ascii.encode('!<arch>\ndebian-binary')),
+        isTrue,
+      );
+      expect(
+        AppUpdateService.verifyDownloadedPackageMagicBytes('app.exe', utf8.encode('<!DOCTYPE html><html>')),
+        isFalse,
+      );
+    });
+
+    test('downloadUpdatePackage vượt qua redirect + form cảnh báo virus + xác thực SHA-256 thành công', () async {
+      // Tạo payload giả lập gói ZIP hợp lệ > 2KB
+      final fakeZipBytes = <int>[0x50, 0x4B, 0x03, 0x04, ...List<int>.filled(4096, 0x42)];
+      final expectedSha = sha256.convert(fakeZipBytes).toString();
+
+      final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      addTearDown(() => server.close(force: true));
+
+      bool cookieSeenOnFinalStep = false;
+      server.listen((HttpRequest req) async {
+        if (req.uri.path == '/start') {
+          req.response
+            ..statusCode = HttpStatus.found
+            ..cookies.add(Cookie('gd_token', 'verified_cookie_123'))
+            ..headers.set(HttpHeaders.locationHeader, '/virus-warning')
+            ..close();
+          return;
+        }
+        if (req.uri.path == '/virus-warning') {
+          final html = '''
+          <html><body>
+          <form id="download-form" action="http://127.0.0.1:${server.port}/actual-file" method="get">
+            <input type="hidden" name="confirm" value="t">
+            <input type="hidden" name="uuid" value="token-999">
+          </form>
+          </body></html>
+          ''';
+          req.response
+            ..statusCode = HttpStatus.ok
+            ..headers.contentType = ContentType.html
+            ..write(html);
+          await req.response.close();
+          return;
+        }
+        if (req.uri.path == '/actual-file') {
+          cookieSeenOnFinalStep = req.cookies.any((c) => c.name == 'gd_token' && c.value == 'verified_cookie_123');
+          expect(req.uri.queryParameters['confirm'], 't');
+          expect(req.uri.queryParameters['uuid'], 'token-999');
+          req.response
+            ..statusCode = HttpStatus.ok
+            ..headers.contentType = ContentType('application', 'zip')
+            ..contentLength = fakeZipBytes.length
+            ..add(fakeZipBytes);
+          await req.response.close();
+          return;
+        }
+        req.response.statusCode = HttpStatus.notFound;
+        await req.response.close();
+      });
+
+      final tempDir = await Directory.systemTemp.createTemp('mxh_update_test_');
+      addTearDown(() {
+        if (tempDir.existsSync()) tempDir.deleteSync(recursive: true);
+      });
+
+      final service = AppUpdateService.forTest();
+      final checkResult = AppUpdateCheckResult(
+        hasUpdate: true,
+        currentVersion: '1.3.0',
+        currentBuildNumber: 3,
+        latestVersion: '1.4.0',
+        assetFileName: 'MXH-Tu-Dong-Portable-Windows-x64-1.4.0.zip',
+        downloadUrl: 'http://127.0.0.1:${server.port}/start',
+        packageKind: 'windows_portable',
+        expectedSha256: expectedSha,
+        driveFolderUrl: AppUpdateService.defaultDriveFolderUrl,
+      );
+
+      final progressEvents = <AppUpdateDownloadProgress>[];
+      final file = await service.downloadUpdatePackage(
+        checkResult,
+        onProgress: progressEvents.add,
+        targetDirectoryOverride: tempDir,
+      );
+
+      expect(cookieSeenOnFinalStep, isTrue);
+      expect(file.existsSync(), isTrue);
+      expect(await file.length(), fakeZipBytes.length);
+      expect(progressEvents.isNotEmpty, isTrue);
+
+      // Kiểm tra trường hợp SHA-256 sai -> phải hủy bỏ và ném lỗi
+      final badShaResult = AppUpdateCheckResult(
+        hasUpdate: true,
+        currentVersion: '1.3.0',
+        currentBuildNumber: 3,
+        latestVersion: '1.4.1',
+        assetFileName: 'MXH-Tu-Dong-Portable-Windows-x64-1.4.1.zip',
+        downloadUrl: 'http://127.0.0.1:${server.port}/start',
+        packageKind: 'windows_portable',
+        expectedSha256: '0000000000000000000000000000000000000000000000000000000000000000',
+        driveFolderUrl: AppUpdateService.defaultDriveFolderUrl,
+      );
+      await expectLater(
+        () => service.downloadUpdatePackage(badShaResult, targetDirectoryOverride: tempDir),
+        throwsA(isA<Exception>()),
+      );
+    });
+  });
+}
