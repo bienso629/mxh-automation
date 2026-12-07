@@ -439,40 +439,104 @@ void main() {
   });
 
   group('AppUpdateService - OS Install & Relaunch Scripts (Windows / Linux / macOS)', () {
-    test('Windows setup/portable scripts ghi đúng UTF-8 BOM, giữ nguyên đường dẫn tiếng Việt và hỗ trợ UAC', () async {
+    test('Windows 3-tier Setup & Portable scripts dùng UTF-16 LE BOM VBScript + CMD không PowerShell ẩn', () async {
       final tempDir = await Directory.systemTemp.createTemp('mxh_win_script_test_');
       addTearDown(() {
         if (tempDir.existsSync()) tempDir.deleteSync(recursive: true);
       });
 
-      final ps = AppUpdateService.buildWindowsSetupUpdateScript(
+      final setupVbs = AppUpdateService.buildWindowsSetupVbsScript(
         targetPid: 4321,
-        installerPath: r'C:\Users\Admin\.agent_mxh_auto\updates\1.3.2\MXH-Tu-Dong-Setup-x64-1.3.2.exe',
+        installerPath: r'C:\Users\Admin\.agent_mxh_auto\updates\1.3.4\MXH-Tu-Dong-Setup-x64-1.3.4.exe',
         exePath: r'C:\Program Files\Diễn viên MXH\agent_mxh_auto.exe',
         installDir: r'C:\Program Files\Diễn viên MXH',
         logFilePath: r'C:\Users\Admin\.agent_mxh_auto\updates\update-windows.log',
+        readyMarkerPath: r'C:\Users\Admin\.agent_mxh_auto\updates\1.3.4\vbs_ready.ok',
+        expectedVersion: '1.3.4',
+        currentVersionStr: '1.3.3',
       );
-      final psFile = File('${tempDir.path}/apply_setup_update.ps1');
-      await AppUpdateService.writeUtf8BomFile(psFile, ps);
+      final vbsFile = File('${tempDir.path}/apply_setup_update.vbs');
+      await AppUpdateService.writeUtf16LeBomFile(vbsFile, setupVbs);
 
-      final rawBytes = await psFile.readAsBytes();
-      expect(rawBytes.take(3).toList(), [0xEF, 0xBB, 0xBF]);
-      final decoded = utf8.decode(rawBytes.sublist(3));
+      // Xác minh BOM UTF-16 LE (0xFF 0xFE) và giải mã đúng tiếng Việt Unicode + CRLF
+      final rawBytes = await vbsFile.readAsBytes();
+      expect(rawBytes.take(2).toList(), [0xFF, 0xFE]);
+      final codeUnits = <int>[];
+      for (int i = 2; i + 1 < rawBytes.length; i += 2) {
+        codeUnits.add(rawBytes[i] | (rawBytes[i + 1] << 8));
+      }
+      final decoded = String.fromCharCodes(codeUnits);
+      expect(decoded, contains('Option Explicit'));
       expect(decoded, contains(r'C:\Program Files\Diễn viên MXH'));
-      expect(decoded, contains('-Verb RunAs'));
-      expect(decoded, contains('"/DIR=`"\$installDir`""'));
-      expect(decoded, contains('Start-Process -FilePath \$launchExe'));
+      expect(decoded, contains(AppUpdateService.windowsInnoUninstallKey));
+      expect(decoded, contains('installerTmpName = "MXH-Tu-Dong-Setup-x64-1.3.4.tmp"'));
+      expect(decoded, contains('exeName = "agent_mxh_auto.exe"'));
+      expect(decoded, contains('WriteReadyMarker'));
+      expect(decoded, contains(r'\data\app.so'));
+      expect(decoded, contains('shellApp.ShellExecute installer, innoArgs, "", "runas", 1'));
+      expect(decoded, contains('shellApp.ShellExecute installer, "", "", "open", 1'));
+      expect(decoded, contains('shellApp.ShellExecute launchExe, "", launchDir, "open", 1'));
+      expect(decoded.toLowerCase(), isNot(contains('powershell')));
+      expect(decoded, contains('\r\n'));
 
-      final portablePs = AppUpdateService.buildWindowsPortableUpdateScript(
+      // Kiểm tra cân bằng khối lệnh VBScript cơ bản
+      expect(RegExp(r'^\s*Sub\s+\w+', multiLine: true).allMatches(decoded).length,
+          RegExp(r'^\s*End Sub\s*$', multiLine: true).allMatches(decoded).length);
+      expect(RegExp(r'^\s*Function\s+\w+', multiLine: true).allMatches(decoded).length,
+          RegExp(r'^\s*End Function\s*$', multiLine: true).allMatches(decoded).length);
+
+      // Kiểm tra Tầng 2 CMD (conhost.exe --headless cmd.exe, KHÔNG PowerShell)
+      final setupCmd = AppUpdateService.buildWindowsSetupCmdScript(
         targetPid: 4321,
-        sourceRootPath: r'C:\Users\Admin\.agent_mxh_auto\updates\1.3.2\staging_win',
-        stagingDirPath: r'C:\Users\Admin\.agent_mxh_auto\updates\1.3.2\staging_win',
+        installerPath: r'C:\Users\Admin\.agent_mxh_auto\updates\1.3.4\MXH-Tu-Dong-Setup-x64-1.3.4.exe',
+        exePath: r'C:\Program Files\Diễn viên MXH\agent_mxh_auto.exe',
+        installDir: r'C:\Program Files\Diễn viên MXH',
+        logFilePath: r'C:\Users\Admin\.agent_mxh_auto\updates\update-windows.log',
+        readyMarkerPath: r'C:\Users\Admin\.agent_mxh_auto\updates\1.3.4\cmd_ready.ok',
+        expectedVersion: '1.3.4',
+        currentVersionStr: '1.3.3',
+      );
+      expect(setupCmd, contains('chcp 65001'));
+      expect(setupCmd, contains('set "INSTALLER_TMP=MXH-Tu-Dong-Setup-x64-1.3.4.tmp"'));
+      expect(setupCmd, contains('set "INNO_KEY=${AppUpdateService.windowsInnoUninstallKey}"'));
+      expect(setupCmd, contains('start "" /wait "%INSTALLER%" /SILENT'));
+      expect(setupCmd, contains(r'\data\app.so'));
+      expect(setupCmd, contains('explorer.exe "%LAUNCH_EXE%"'));
+      expect(setupCmd.toLowerCase(), isNot(contains('powershell')));
+
+      // Kiểm tra Portable ZIP Tầng 1 (VBScript) và Tầng 2 (CMD)
+      final portableVbs = AppUpdateService.buildWindowsPortableVbsScript(
+        targetPid: 4321,
+        sourceRootPath: r'C:\Users\Admin\.agent_mxh_auto\updates\1.3.4\staging_win',
+        stagingDirPath: r'C:\Users\Admin\.agent_mxh_auto\updates\1.3.4\staging_win',
         currentAppDir: r'D:\Tools\Diễn viên MXH',
         exePath: r'D:\Tools\Diễn viên MXH\agent_mxh_auto.exe',
         logFilePath: r'C:\Users\Admin\.agent_mxh_auto\updates\update-windows.log',
+        readyMarkerPath: r'C:\Users\Admin\.agent_mxh_auto\updates\1.3.4\vbs_port_ready.ok',
       );
-      expect(portablePs, contains(r'D:\Tools\Diễn viên MXH'));
-      expect(portablePs, contains('Copy-Item -Path (Join-Path \$sourceRoot \'*\')'));
+      expect(portableVbs, contains('Option Explicit'));
+      expect(portableVbs, contains(r'D:\Tools\Diễn viên MXH'));
+      expect(portableVbs, contains('Sub CopyTree(srcDir, dstDir)'));
+      expect(portableVbs, contains('WriteReadyMarker'));
+      expect(portableVbs, contains('shellApp.ShellExecute exePath, "", currentAppDir, "open", 1'));
+      expect(portableVbs.toLowerCase(), isNot(contains('powershell')));
+      expect(RegExp(r'^\s*Sub\s+\w+', multiLine: true).allMatches(portableVbs).length,
+          RegExp(r'^\s*End Sub\s*$', multiLine: true).allMatches(portableVbs).length);
+      expect(RegExp(r'^\s*Function\s+\w+', multiLine: true).allMatches(portableVbs).length,
+          RegExp(r'^\s*End Function\s*$', multiLine: true).allMatches(portableVbs).length);
+
+      final portableCmd = AppUpdateService.buildWindowsPortableCmdScript(
+        targetPid: 4321,
+        sourceRootPath: r'C:\Users\Admin\.agent_mxh_auto\updates\1.3.4\staging_win',
+        stagingDirPath: r'C:\Users\Admin\.agent_mxh_auto\updates\1.3.4\staging_win',
+        currentAppDir: r'D:\Tools\Diễn viên MXH',
+        exePath: r'D:\Tools\Diễn viên MXH\agent_mxh_auto.exe',
+        logFilePath: r'C:\Users\Admin\.agent_mxh_auto\updates\update-windows.log',
+        readyMarkerPath: r'C:\Users\Admin\.agent_mxh_auto\updates\1.3.4\cmd_port_ready.ok',
+      );
+      expect(portableCmd, contains('robocopy.exe'));
+      expect(portableCmd, contains(r'D:\Tools\Diễn viên MXH'));
+      expect(portableCmd.toLowerCase(), isNot(contains('powershell')));
     });
 
     test('Linux .deb và macOS .dmg/.zip update scripts hợp lệ cú pháp bash -n và giữ đúng phiên GUI', () async {

@@ -139,9 +139,9 @@ class AppUpdateService extends ChangeNotifier {
 
   /// Phiên bản ứng dụng hiện tại (tự động đồng bộ từ `pubspec.yaml` qua `--dart-define` khi build release).
   static const String currentVersion =
-      String.fromEnvironment('APP_VERSION', defaultValue: '1.3.3');
+      String.fromEnvironment('APP_VERSION', defaultValue: '1.3.4');
   static const int currentBuildNumber =
-      int.fromEnvironment('APP_BUILD_NUMBER', defaultValue: 6);
+      int.fromEnvironment('APP_BUILD_NUMBER', defaultValue: 7);
 
   /// Thư mục Google Drive công khai mặc định chứa các bản phát hành của phần mềm.
   static const String defaultDriveFolderId = '1-q0TufuSBqKLPPz8vj8kfHrXSjB8_Sng';
@@ -1194,9 +1194,35 @@ class AppUpdateService extends ChangeNotifier {
 
   static String _shQuote(String s) => "'${s.replaceAll("'", "'\\''")}'";
 
-  static String _psQuote(String s) => "'${s.replaceAll("'", "''")}'";
+  static String _vbsStringLiteral(String s) {
+    final clean = s.replaceAll(RegExp(r'[\r\n]+'), ' ').replaceAll('"', '""');
+    return '"$clean"';
+  }
 
-  /// Ghi tệp PowerShell với UTF-8 BOM (0xEF 0xBB 0xBF) để PowerShell 5.1 trên Windows đọc đúng đường dẫn tiếng Việt ("Diễn viên MXH").
+  static String _cmdSetEscape(String s) {
+    return s.replaceAll(RegExp(r'[\r\n]+'), ' ').replaceAll('%', '%%');
+  }
+
+  /// Mã AppId của Inno Setup (`scripts/installer_windows.iss`) dùng để xác minh `DisplayVersion` trong Registry.
+  static const String windowsInnoUninstallKey = '{C8E24D9F-5D5B-4F8A-9A2E-4F3D6F2C1A9E}_is1';
+
+  /// Ghi tệp VBScript với UTF-16 LE có BOM (0xFF 0xFE) và CRLF để `wscript.exe` đọc chuẩn đường dẫn tiếng Việt Unicode ("Diễn viên MXH").
+  @visibleForTesting
+  static Future<void> writeUtf16LeBomFile(File file, String content) async {
+    final normalized = content.replaceAll('\r\n', '\n').replaceAll('\n', '\r\n');
+    final units = normalized.codeUnits;
+    final bytes = Uint8List(2 + units.length * 2);
+    bytes[0] = 0xFF;
+    bytes[1] = 0xFE;
+    for (int i = 0; i < units.length; i++) {
+      final cu = units[i];
+      bytes[2 + i * 2] = cu & 0xFF;
+      bytes[2 + i * 2 + 1] = (cu >> 8) & 0xFF;
+    }
+    await file.writeAsBytes(bytes, flush: true);
+  }
+
+  /// Ghi tệp văn bản với UTF-8 BOM (0xEF 0xBB 0xBF) và CRLF.
   @visibleForTesting
   static Future<void> writeUtf8BomFile(File file, String content) async {
     final normalized = content.replaceAll('\r\n', '\n').replaceAll('\n', '\r\n');
@@ -1204,193 +1230,1131 @@ class AppUpdateService extends ChangeNotifier {
     await file.writeAsBytes(bytes, flush: true);
   }
 
-  /// Tạo script PowerShell nâng cấp Windows (hỗ trợ cả Inno Setup `.exe` với UAC & `.zip` Portable, chống khóa file, tự mở lại app).
+  /// Ghi tệp Windows CMD (.cmd) với UTF-8 không BOM + CRLF (dùng chung `chcp 65001`).
   @visibleForTesting
-  static String buildWindowsSetupUpdateScript({
+  static Future<void> writeUtf8CrlfFile(File file, String content) async {
+    final normalized = content.replaceAll('\r\n', '\n').replaceAll('\n', '\r\n');
+    await file.writeAsBytes(utf8.encode(normalized), flush: true);
+  }
+
+  static String _winBasename(String pathStr, String fallback) {
+    final b = p.windows.basename(pathStr).trim();
+    return b.isNotEmpty ? b : fallback;
+  }
+
+  static String _winTrimTrailingSlash(String pathStr) {
+    return pathStr.trim().replaceAll(RegExp(r'[\\/]+$'), '');
+  }
+
+  static String _deriveInnoTmpProcessName(String installerFileName) {
+    final lower = installerFileName.toLowerCase();
+    if (lower.endsWith('.exe')) {
+      return '${installerFileName.substring(0, installerFileName.length - 4)}.tmp';
+    }
+    return '';
+  }
+
+  /// Tầng 1 Windows Setup (Ưu tiên tuyệt đối — KHÔNG dùng PowerShell ẩn):
+  /// VBScript (.vbs, UTF-16 LE BOM) chạy bằng `C:\Windows\System32\wscript.exe //B //Nologo`:
+  /// - `wscript.exe` là binary GUI chuẩn của Windows: không bật cửa sổ terminal, không bị Windows Defender/ASR chặn như `powershell -ExecutionPolicy Bypass -WindowStyle Hidden`.
+  /// - Tạo tệp cờ `readyMarkerPath` ngay khi khởi động để ứng dụng xác nhận kịch bản thật sự đang chạy trước khi `exit(0)`.
+  /// - Đợi tiến trình chính thoát, dọn sạch tiến trình con đang khóa tệp trong thư mục cài đặt, chạy Inno Setup (`/SILENT ... /DIR="..."`) qua UAC `ShellExecute "runas"`, theo dõi cả tiến trình `.exe` và tiến trình con giải nén `.tmp` của Inno Setup.
+  /// - Xác minh thực tế bản mới qua Registry `DisplayVersion` (`{C8E24D9F-5D5B-4F8A-9A2E-4F3D6F2C1A9E}_is1`) và chữ ký `data\app.so` / `agent_mxh_auto.exe`.
+  /// - Nếu không xác minh được bản mới: giữ nguyên bộ cài và mở giao diện cài đặt tương tác; nếu thành công: tự mở lại `agent_mxh_auto.exe` trong phiên user thường.
+  @visibleForTesting
+  static String buildWindowsSetupVbsScript({
     required int targetPid,
     required String installerPath,
     required String exePath,
     required String installDir,
     required String logFilePath,
+    required String readyMarkerPath,
+    String expectedVersion = '',
+    String currentVersionStr = '',
   }) {
-    final exeName = p.basename(exePath).isNotEmpty ? p.basename(exePath) : 'agent_mxh_auto.exe';
-    return '''
-\$ErrorActionPreference = 'SilentlyContinue'
-\$targetPid = $targetPid
-\$installer = ${_psQuote(installerPath)}
-\$exePath = ${_psQuote(exePath)}
-\$installDir = ${_psQuote(installDir)}
-\$exeName = ${_psQuote(exeName)}
-\$logFile = ${_psQuote(logFilePath)}
+    final cleanInstallDir = _winTrimTrailingSlash(installDir);
+    final exeName = _winBasename(exePath, 'agent_mxh_auto.exe');
+    final installerName = _winBasename(installerPath, 'MXH-Tu-Dong-Setup.exe');
+    final installerTmpName = _deriveInnoTmpProcessName(installerName);
 
-function Write-UpdateLog([string]\$msg) {
-  try {
-    \$ts = (Get-Date).ToString('yyyy-MM-dd HH:mm:ss')
-    Add-Content -LiteralPath \$logFile -Value "[\$ts] \$msg" -Encoding UTF8
-  } catch {}
-}
-
-Write-UpdateLog "=== Start Windows Setup Update ==="
-Write-UpdateLog "PID=\$targetPid installer=\$installer exePath=\$exePath installDir=\$installDir"
-
-# 1. Đợi tiến trình chính thoát hoàn toàn
-for (\$i = 0; \$i -lt 50; \$i++) {
-  if (-not (Get-Process -Id \$targetPid -ErrorAction SilentlyContinue)) { break }
-  if (\$i -eq 25) {
-    Write-UpdateLog "Main PID still alive after 10s -> stopping"
-    Stop-Process -Id \$targetPid -Force -ErrorAction SilentlyContinue
+    return [
+      'Option Explicit',
+      '',
+      'Const HKCU = &H80000001',
+      'Const HKLM = &H80000002',
+      'Const INNO_APP_KEY = "$windowsInnoUninstallKey"',
+      '',
+      'Dim fso, sh, shellApp, wmi, regObj',
+      'Set fso = CreateObject("Scripting.FileSystemObject")',
+      'Set sh = CreateObject("WScript.Shell")',
+      'Set shellApp = CreateObject("Shell.Application")',
+      'On Error Resume Next',
+      'Set wmi = GetObject("winmgmts:\\\\.\\root\\cimv2")',
+      'Set regObj = GetObject("winmgmts:\\\\.\\root\\default:StdRegProv")',
+      'Err.Clear',
+      '',
+      'Dim targetPid, installer, installerName, installerTmpName, installDir, exePath, exeName, expectedVer, currentVer, logFile, readyMarker',
+      'targetPid = $targetPid',
+      'installer = ${_vbsStringLiteral(installerPath)}',
+      'installerName = ${_vbsStringLiteral(installerName)}',
+      'installerTmpName = ${_vbsStringLiteral(installerTmpName)}',
+      'installDir = ${_vbsStringLiteral(cleanInstallDir)}',
+      'exePath = ${_vbsStringLiteral(exePath)}',
+      'exeName = ${_vbsStringLiteral(exeName)}',
+      'expectedVer = ${_vbsStringLiteral(expectedVersion.trim())}',
+      'currentVer = ${_vbsStringLiteral(currentVersionStr.trim())}',
+      'logFile = ${_vbsStringLiteral(logFilePath)}',
+      'readyMarker = ${_vbsStringLiteral(readyMarkerPath)}',
+      '',
+      'Function SafeStr(v)',
+      '    If IsNull(v) Or IsEmpty(v) Then',
+      '        SafeStr = ""',
+      '    Else',
+      '        SafeStr = CStr(v)',
+      '    End If',
+      'End Function',
+      '',
+      'Function SanitizeAscii(text)',
+      '    Dim i, ch, code, outStr',
+      '    outStr = ""',
+      '    For i = 1 To Len(text)',
+      '        ch = Mid(text, i, 1)',
+      '        code = AscW(ch)',
+      '        If code >= 32 And code <= 126 Then',
+      '            outStr = outStr & ch',
+      '        ElseIf code = 9 Then',
+      '            outStr = outStr & " "',
+      '        Else',
+      '            outStr = outStr & "?"',
+      '        End If',
+      '    Next',
+      '    SanitizeAscii = outStr',
+      'End Function',
+      '',
+      'Sub EnsureDir(dirPath)',
+      '    On Error Resume Next',
+      '    If dirPath = "" Then Exit Sub',
+      '    If fso.FolderExists(dirPath) Then Exit Sub',
+      '    Dim parentDir',
+      '    parentDir = fso.GetParentFolderName(dirPath)',
+      '    If parentDir <> "" And parentDir <> dirPath And Not fso.FolderExists(parentDir) Then',
+      '        EnsureDir parentDir',
+      '    End If',
+      '    fso.CreateFolder dirPath',
+      '    Err.Clear',
+      'End Sub',
+      '',
+      'Sub WriteReadyMarker()',
+      '    On Error Resume Next',
+      '    If readyMarker = "" Then Exit Sub',
+      '    EnsureDir fso.GetParentFolderName(readyMarker)',
+      '    Dim ts',
+      '    Set ts = fso.CreateTextFile(readyMarker, True)',
+      '    If Err.Number = 0 Then',
+      '        ts.WriteLine "ready"',
+      '        ts.Close',
+      '    End If',
+      '    Err.Clear',
+      'End Sub',
+      '',
+      'Sub LogMsg(msg)',
+      '    On Error Resume Next',
+      '    If logFile = "" Then Exit Sub',
+      '    EnsureDir fso.GetParentFolderName(logFile)',
+      '    Dim ts',
+      '    Set ts = fso.OpenTextFile(logFile, 8, True, 0)',
+      '    If Err.Number = 0 Then',
+      '        ts.WriteLine "[" & CStr(Now) & "] " & SanitizeAscii(CStr(msg))',
+      '        ts.Close',
+      '    End If',
+      '    Err.Clear',
+      'End Sub',
+      '',
+      'Function GetFileSig(p)',
+      '    On Error Resume Next',
+      '    GetFileSig = ""',
+      '    If p = "" Then Exit Function',
+      '    If Not fso.FileExists(p) Then Exit Function',
+      '    Dim f',
+      '    Set f = fso.GetFile(p)',
+      '    If Err.Number = 0 Then',
+      '        GetFileSig = CStr(f.DateLastModified) & "|" & CStr(f.Size)',
+      '    End If',
+      '    Err.Clear',
+      'End Function',
+      '',
+      'Function IsPidRunning(pidNum)',
+      '    On Error Resume Next',
+      '    IsPidRunning = False',
+      '    If pidNum <= 0 Or wmi Is Nothing Then Exit Function',
+      '    Dim col, proc',
+      '    Set col = wmi.ExecQuery("SELECT ProcessId FROM Win32_Process WHERE ProcessId=" & CStr(pidNum))',
+      '    If Err.Number <> 0 Then',
+      '        Err.Clear',
+      '        Exit Function',
+      '    End If',
+      '    For Each proc In col',
+      '        IsPidRunning = True',
+      '        Exit For',
+      '    Next',
+      '    Err.Clear',
+      'End Function',
+      '',
+      'Sub KillPid(pidNum)',
+      '    On Error Resume Next',
+      '    If pidNum <= 0 Or wmi Is Nothing Then Exit Sub',
+      '    Dim col, proc',
+      '    Set col = wmi.ExecQuery("SELECT * FROM Win32_Process WHERE ProcessId=" & CStr(pidNum))',
+      '    If Err.Number <> 0 Then',
+      '        Err.Clear',
+      '        Exit Sub',
+      '    End If',
+      '    For Each proc In col',
+      '        proc.Terminate',
+      '    Next',
+      '    Err.Clear',
+      'End Sub',
+      '',
+      'Function IsNameRunning(procName)',
+      '    On Error Resume Next',
+      '    IsNameRunning = False',
+      '    If procName = "" Or wmi Is Nothing Then Exit Function',
+      '    Dim safeName, col, proc',
+      '    safeName = Replace(procName, "\'", "\'\'")',
+      '    Set col = wmi.ExecQuery("SELECT ProcessId FROM Win32_Process WHERE Name=\'" & safeName & "\'")',
+      '    If Err.Number <> 0 Then',
+      '        Err.Clear',
+      '        Exit Function',
+      '    End If',
+      '    For Each proc In col',
+      '        IsNameRunning = True',
+      '        Exit For',
+      '    Next',
+      '    Err.Clear',
+      'End Function',
+      '',
+      'Function IsInstallerRunning()',
+      '    On Error Resume Next',
+      '    IsInstallerRunning = False',
+      '    If IsNameRunning(installerName) Then',
+      '        IsInstallerRunning = True',
+      '        Exit Function',
+      '    End If',
+      '    If installerTmpName <> "" And IsNameRunning(installerTmpName) Then',
+      '        IsInstallerRunning = True',
+      '        Exit Function',
+      '    End If',
+      '    Err.Clear',
+      'End Function',
+      '',
+      'Sub KillByName(procName)',
+      '    On Error Resume Next',
+      '    If procName = "" Or wmi Is Nothing Then Exit Sub',
+      '    Dim safeName, col, proc',
+      '    safeName = Replace(procName, "\'", "\'\'")',
+      '    Set col = wmi.ExecQuery("SELECT * FROM Win32_Process WHERE Name=\'" & safeName & "\'")',
+      '    If Err.Number <> 0 Then',
+      '        Err.Clear',
+      '        Exit Sub',
+      '    End If',
+      '    For Each proc In col',
+      '        proc.Terminate',
+      '    Next',
+      '    Err.Clear',
+      'End Sub',
+      '',
+      'Sub KillProcessesInDir(dirPath)',
+      '    On Error Resume Next',
+      '    If dirPath = "" Or wmi Is Nothing Then Exit Sub',
+      '    Dim normDir, col, proc, ep',
+      '    normDir = LCase(dirPath)',
+      '    If Right(normDir, 1) <> "\\" Then normDir = normDir & "\\"',
+      '    Set col = wmi.ExecQuery("SELECT ProcessId, ExecutablePath FROM Win32_Process WHERE ExecutablePath IS NOT NULL")',
+      '    If Err.Number <> 0 Then',
+      '        Err.Clear',
+      '        Exit Sub',
+      '    End If',
+      '    For Each proc In col',
+      '        ep = LCase(SafeStr(proc.ExecutablePath))',
+      '        If ep <> "" And Left(ep, Len(normDir)) = normDir Then',
+      '            proc.Terminate',
+      '        End If',
+      '    Next',
+      '    Err.Clear',
+      'End Sub',
+      '',
+      'Function HasUninstallVersion(hive, ver)',
+      '    On Error Resume Next',
+      '    HasUninstallVersion = False',
+      '    If ver = "" Or regObj Is Nothing Then Exit Function',
+      '    Dim roots, rIdx, basePath, directKey, dispVer, subKeys, subKey, fullKey, dispName, instLoc',
+      '    roots = Array( _',
+      '        "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall", _',
+      '        "SOFTWARE\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Uninstall" _',
+      '    )',
+      '    For rIdx = 0 To UBound(roots)',
+      '        basePath = roots(rIdx)',
+      '        directKey = basePath & "\\" & INNO_APP_KEY',
+      '        dispVer = ""',
+      '        regObj.GetStringValue hive, directKey, "DisplayVersion", dispVer',
+      '        If Err.Number = 0 And LCase(Trim(SafeStr(dispVer))) = LCase(Trim(ver)) Then',
+      '            HasUninstallVersion = True',
+      '            Exit Function',
+      '        End If',
+      '        Err.Clear',
+      '        subKeys = Null',
+      '        regObj.EnumKey hive, basePath, subKeys',
+      '        If Err.Number = 0 And IsArray(subKeys) Then',
+      '            For Each subKey In subKeys',
+      '                fullKey = basePath & "\\" & subKey',
+      '                dispName = ""',
+      '                instLoc = ""',
+      '                dispVer = ""',
+      '                regObj.GetStringValue hive, fullKey, "DisplayName", dispName',
+      '                regObj.GetStringValue hive, fullKey, "InstallLocation", instLoc',
+      '                If (InStr(1, SafeStr(dispName), "Diễn viên MXH", 1) > 0) Or (InStr(1, SafeStr(dispName), "MXH", 1) > 0 And InStr(1, SafeStr(instLoc), installDir, 1) > 0) Then',
+      '                    regObj.GetStringValue hive, fullKey, "DisplayVersion", dispVer',
+      '                    If LCase(Trim(SafeStr(dispVer))) = LCase(Trim(ver)) Then',
+      '                        HasUninstallVersion = True',
+      '                        Exit Function',
+      '                    End If',
+      '                End If',
+      '            Next',
+      '        End If',
+      '        Err.Clear',
+      '    Next',
+      '    Err.Clear',
+      'End Function',
+      '',
+      'Function ResolveInstalledExe()',
+      '    On Error Resume Next',
+      '    ResolveInstalledExe = ""',
+      '    Dim localApp, progFiles, candidates, i',
+      '    localApp = sh.ExpandEnvironmentStrings("%LOCALAPPDATA%")',
+      '    progFiles = sh.ExpandEnvironmentStrings("%ProgramFiles%")',
+      '    candidates = Array( _',
+      '        exePath, _',
+      '        installDir & "\\" & exeName, _',
+      '        progFiles & "\\Diễn viên MXH\\" & exeName, _',
+      '        localApp & "\\Programs\\Diễn viên MXH\\" & exeName _',
+      '    )',
+      '    For i = 0 To UBound(candidates)',
+      '        If candidates(i) <> "" And fso.FileExists(candidates(i)) Then',
+      '            ResolveInstalledExe = candidates(i)',
+      '            Exit Function',
+      '        End If',
+      '    Next',
+      '    Err.Clear',
+      'End Function',
+      '',
+      'Function VerifyInstalled(beforeExeSig, beforeAppSoSig, beforeRegMatched, innoExit)',
+      '    On Error Resume Next',
+      '    VerifyInstalled = False',
+      '    Dim checkExe, checkDir, afterAppSoSig, afterExeSig',
+      '    checkExe = ResolveInstalledExe()',
+      '    If checkExe = "" Then',
+      '        LogMsg "Verify: executable not found after Inno Setup!"',
+      '        Exit Function',
+      '    End If',
+      '    If expectedVer <> "" And Not beforeRegMatched Then',
+      '        If HasUninstallVersion(HKLM, expectedVer) Or HasUninstallVersion(HKCU, expectedVer) Then',
+      '            LogMsg "Verify: DisplayVersion " & expectedVer & " confirmed in Registry."',
+      '            VerifyInstalled = True',
+      '            Exit Function',
+      '        End If',
+      '    End If',
+      '    checkDir = fso.GetParentFolderName(checkExe)',
+      '    afterAppSoSig = GetFileSig(checkDir & "\\data\\app.so")',
+      '    If afterAppSoSig = "" Then afterAppSoSig = GetFileSig(installDir & "\\data\\app.so")',
+      '    afterExeSig = GetFileSig(checkExe)',
+      '    LogMsg "Verify signatures: exe=[" & afterExeSig & "] appSo=[" & afterAppSoSig & "] innoExit=" & CStr(innoExit)',
+      '    If innoExit = 0 Then',
+      '        If afterAppSoSig <> "" And afterAppSoSig <> beforeAppSoSig Then',
+      '            VerifyInstalled = True',
+      '            Exit Function',
+      '        End If',
+      '        If afterExeSig <> "" And afterExeSig <> beforeExeSig Then',
+      '            VerifyInstalled = True',
+      '            Exit Function',
+      '        End If',
+      '    End If',
+      '    Err.Clear',
+      'End Function',
+      '',
+      'Sub CleanupSelf()',
+      '    On Error Resume Next',
+      '    If readyMarker <> "" And fso.FileExists(readyMarker) Then',
+      '        fso.DeleteFile readyMarker, True',
+      '    End If',
+      '    If fso.FileExists(WScript.ScriptFullName) Then',
+      '        fso.DeleteFile WScript.ScriptFullName, True',
+      '    End If',
+      '    Err.Clear',
+      'End Sub',
+      '',
+      'WriteReadyMarker',
+      'LogMsg "========================================"',
+      'LogMsg "Start Windows Setup auto-update (VBS): PID=" & CStr(targetPid) & " current=" & currentVer & " expected=" & expectedVer',
+      'LogMsg "installer=" & installer & " installDir=" & installDir & " exePath=" & exePath',
+      '',
+      'If Not fso.FileExists(installer) Then',
+      '    LogMsg "ERROR: Installer file not found: " & installer',
+      '    CleanupSelf',
+      '    WScript.Quit 0',
+      'End If',
+      '',
+      'Dim beforeExeSig, beforeAppSoSig, beforeRegMatched',
+      'beforeExeSig = GetFileSig(exePath)',
+      'beforeAppSoSig = GetFileSig(installDir & "\\data\\app.so")',
+      'beforeRegMatched = False',
+      'If expectedVer <> "" Then',
+      '    If HasUninstallVersion(HKLM, expectedVer) Or HasUninstallVersion(HKCU, expectedVer) Then',
+      '        beforeRegMatched = True',
+      '    End If',
+      'End If',
+      'LogMsg "Before signatures: exe=[" & beforeExeSig & "] appSo=[" & beforeAppSoSig & "] regMatched=" & CStr(beforeRegMatched)',
+      '',
+      '\' 1. Wait for main app PID to exit (max 12s, force-terminate PID at 6s)',
+      'Dim waitStep',
+      'If wmi Is Nothing Then',
+      '    WScript.Sleep 2500',
+      'Else',
+      '    For waitStep = 1 To 24',
+      '        If Not IsPidRunning(targetPid) Then Exit For',
+      '        If waitStep = 12 Then',
+      '            LogMsg "Main PID " & CStr(targetPid) & " still alive after 6s -> terminating via WMI"',
+      '            KillPid targetPid',
+      '        End If',
+      '        WScript.Sleep 500',
+      '    Next',
+      'End If',
+      '',
+      '\' 2. Terminate lingering app/helper processes locking files in installDir',
+      'LogMsg "Terminating lingering app processes..."',
+      'KillByName exeName',
+      'KillProcessesInDir installDir',
+      'WScript.Sleep 1200',
+      '',
+      '\' 3. Check write permission on installDir',
+      'Dim canWrite, probeFile, probeTs',
+      'canWrite = False',
+      'Randomize',
+      'probeFile = installDir & "\\.mxh_write_probe_" & CStr(Int(Rnd * 99999)) & ".tmp"',
+      'On Error Resume Next',
+      'Set probeTs = fso.CreateTextFile(probeFile, True)',
+      'If Err.Number = 0 Then',
+      '    probeTs.WriteLine "ok"',
+      '    probeTs.Close',
+      '    fso.DeleteFile probeFile, True',
+      '    canWrite = True',
+      'End If',
+      'Err.Clear',
+      'LogMsg "Write check: canWrite=" & CStr(canWrite)',
+      '',
+      '\' 4. Run Inno Setup installer silently and verify actual installed version/files',
+      'Dim innoArgs, installedOk, innoExit, seenInstaller, sec',
+      'innoArgs = "/SILENT /SUPPRESSMSGBOXES /NORESTART /SP- /CLOSEAPPLICATIONS /FORCECLOSEAPPLICATIONS /DIR=""" & installDir & """"',
+      'installedOk = False',
+      'innoExit = -1',
+      '',
+      'If canWrite Then',
+      '    LogMsg "Attempting direct Inno Setup install: " & installer & " " & innoArgs',
+      '    On Error Resume Next',
+      '    innoExit = sh.Run("""" & installer & """ " & innoArgs, 1, True)',
+      '    If Err.Number <> 0 Then',
+      '        LogMsg "Direct sh.Run failed/requires UAC (" & CStr(Err.Number) & "): " & Err.Description',
+      '        innoExit = -1',
+      '        Err.Clear',
+      '    Else',
+      '        LogMsg "Direct Inno Setup exit code: " & CStr(innoExit)',
+      '        WScript.Sleep 1000',
+      '        installedOk = VerifyInstalled(beforeExeSig, beforeAppSoSig, beforeRegMatched, innoExit)',
+      '    End If',
+      'End If',
+      '',
+      'If Not installedOk Then',
+      '    LogMsg "Attempting elevated Inno Setup silent install via ShellExecute runas..."',
+      '    On Error Resume Next',
+      '    shellApp.ShellExecute installer, innoArgs, "", "runas", 1',
+      '    If Err.Number <> 0 Then',
+      '        LogMsg "Elevated ShellExecute error (" & CStr(Err.Number) & "): " & Err.Description',
+      '        Err.Clear',
+      '    Else',
+      '        seenInstaller = False',
+      '        If wmi Is Nothing Then',
+      '            For sec = 1 To 45',
+      '                If VerifyInstalled(beforeExeSig, beforeAppSoSig, beforeRegMatched, 0) Then',
+      '                    installedOk = True',
+      '                    WScript.Sleep 2000',
+      '                    Exit For',
+      '                End If',
+      '                WScript.Sleep 1000',
+      '            Next',
+      '        Else',
+      '            For sec = 1 To 120',
+      '                If IsInstallerRunning() Then',
+      '                    seenInstaller = True',
+      '                    LogMsg "Detected elevated Inno Setup running."',
+      '                    Exit For',
+      '                End If',
+      '                If VerifyInstalled(beforeExeSig, beforeAppSoSig, beforeRegMatched, 0) Then',
+      '                    installedOk = True',
+      '                    Exit For',
+      '                End If',
+      '                WScript.Sleep 500',
+      '            Next',
+      '            If seenInstaller And Not installedOk Then',
+      '                For sec = 1 To 240',
+      '                    If Not IsInstallerRunning() Then Exit For',
+      '                    WScript.Sleep 1000',
+      '                Next',
+      '                LogMsg "Elevated Inno Setup finished."',
+      '                WScript.Sleep 1500',
+      '            End If',
+      '        End If',
+      '        If Not installedOk Then',
+      '            installedOk = VerifyInstalled(beforeExeSig, beforeAppSoSig, beforeRegMatched, 0)',
+      '        End If',
+      '    End If',
+      'End If',
+      '',
+      'If Not installedOk Then',
+      '    LogMsg "Silent install did not verify (exit=" & CStr(innoExit) & ", expected=" & expectedVer & ") -> launching interactive installer UI and preserving installer file"',
+      '    On Error Resume Next',
+      '    shellApp.ShellExecute installer, "", "", "open", 1',
+      '    Err.Clear',
+      '    CleanupSelf',
+      '    WScript.Quit 0',
+      'End If',
+      '',
+      '\' 5. Verified updated installation -> wait 3s for Inno [Run]; if not running, relaunch app in user session',
+      'LogMsg "Verified updated installation -> checking if app relaunched..."',
+      'WScript.Sleep 3000',
+      'Dim launchExe, launchDir, relaunchErr',
+      'If Not IsNameRunning(exeName) Then',
+      '    launchExe = ResolveInstalledExe()',
+      '    If launchExe <> "" Then',
+      '        launchDir = fso.GetParentFolderName(launchExe)',
+      '        LogMsg "Relaunching updated app via ShellExecute: " & launchExe',
+      '        relaunchErr = 0',
+      '        On Error Resume Next',
+      '        shellApp.ShellExecute launchExe, "", launchDir, "open", 1',
+      '        relaunchErr = Err.Number',
+      '        If relaunchErr <> 0 Then',
+      '            LogMsg "ShellExecute relaunch error: " & Err.Description',
+      '            Err.Clear',
+      '        End If',
+      '        WScript.Sleep 2500',
+      '        If relaunchErr <> 0 Or ((Not (wmi Is Nothing)) And (Not IsNameRunning(exeName))) Then',
+      '            LogMsg "App not visible after ShellExecute -> retrying via WScript.Shell Run"',
+      '            sh.Run """" & launchExe & """", 1, False',
+      '            Err.Clear',
+      '        End If',
+      '    Else',
+      '        LogMsg "WARNING: Could not find updated executable to relaunch!"',
+      '    End If',
+      'Else',
+      '    LogMsg "Updated app is already running."',
+      'End If',
+      '',
+      'WScript.Sleep 2000',
+      'On Error Resume Next',
+      'If fso.FileExists(installer) Then fso.DeleteFile installer, True',
+      'Err.Clear',
+      'CleanupSelf',
+      'WScript.Quit 0',
+    ].join('\r\n');
   }
-  Start-Sleep -Milliseconds 400
-}
 
-# 2. Dọn mọi tiến trình con còn giữ khóa DLL trong thư mục cài đặt
-for (\$pass = 0; \$pass -lt 8; \$pass++) {
-  \$locked = @()
-  try {
-    \$locked = @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object {
-      \$_.ProcessId -ne \$PID -and \$_.ExecutablePath -and \$_.ExecutablePath.StartsWith(\$installDir, [System.StringComparison]::OrdinalIgnoreCase)
-    })
-  } catch {}
-  if (\$locked.Count -eq 0) { break }
-  Write-UpdateLog "Pass \$pass: terminating \$(\$locked.Count) lingering process(es) in \$installDir"
-  foreach (\$lp in \$locked) {
-    try { Stop-Process -Id \$lp.ProcessId -Force -ErrorAction SilentlyContinue } catch {}
-  }
-  Start-Sleep -Milliseconds 500
-}
-Start-Sleep -Milliseconds 700
-
-# 3. Kiểm tra quyền ghi thư mục cài đặt để quyết định chạy thường hay nâng quyền UAC (-Verb RunAs)
-\$isPerMachine = \$false
-if (\$env:ProgramFiles -and \$installDir.StartsWith(\$env:ProgramFiles, [System.StringComparison]::OrdinalIgnoreCase)) { \$isPerMachine = \$true }
-if (\${env:ProgramFiles(x86)} -and \$installDir.StartsWith(\${env:ProgramFiles(x86)}, [System.StringComparison]::OrdinalIgnoreCase)) { \$isPerMachine = \$true }
-\$canWriteDir = \$false
-if (-not \$isPerMachine) {
-  try {
-    \$probe = Join-Path \$installDir ('.mxh_probe_' + [Guid]::NewGuid().ToString('N'))
-    [System.IO.File]::WriteAllText(\$probe, 'ok')
-    Remove-Item -LiteralPath \$probe -Force -ErrorAction SilentlyContinue
-    \$canWriteDir = \$true
-  } catch { \$canWriteDir = \$false }
-}
-Write-UpdateLog "isPerMachine=\$isPerMachine canWriteDir=\$canWriteDir"
-
-function Invoke-InnoSilent([bool]\$elevated) {
-  \$argList = @('/SILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/SP-', '/CLOSEAPPLICATIONS', "/DIR=`"\$installDir`"")
-  Write-UpdateLog "Running Inno Setup (elevated=\$elevated): \$installer \$(\$argList -join ' ')"
-  try {
-    if (\$elevated) {
-      \$p = Start-Process -FilePath \$installer -ArgumentList \$argList -Verb RunAs -PassThru
-    } else {
-      \$p = Start-Process -FilePath \$installer -ArgumentList \$argList -PassThru
-    }
-    if (\$null -eq \$p) { return -1 }
-    \$null = \$p.Handle
-    \$p.WaitForExit()
-    Write-UpdateLog "Inno Setup exitCode (elevated=\$elevated): \$(\$p.ExitCode)"
-    return [int]\$p.ExitCode
-  } catch {
-    Write-UpdateLog "Start-Process exception (elevated=\$elevated): \$(\$_.Exception.Message)"
-    return -1
-  }
-}
-
-\$exitCode = -1
-if (\$canWriteDir) {
-  \$exitCode = Invoke-InnoSilent -elevated \$false
-  if (\$exitCode -ne 0) {
-    Write-UpdateLog "Non-elevated install failed (\$exitCode) -> retrying with UAC elevation"
-    \$exitCode = Invoke-InnoSilent -elevated \$true
-  }
-} else {
-  \$exitCode = Invoke-InnoSilent -elevated \$true
-}
-
-if (\$exitCode -ne 0) {
-  Write-UpdateLog "Silent install failed (exit=\$exitCode) -> launching interactive installer as fallback"
-  try { Start-Process -FilePath \$installer } catch {}
-  exit \$exitCode
-}
-
-# 4. Đợi ngắn kiểm tra Inno Setup [Run] đã mở lại app chưa; nếu chưa thì tự khởi động lại bản mới
-Start-Sleep -Seconds 2
-\$alreadyRunning = \$false
-try {
-  \$running = @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object {
-    \$_.Name -ieq \$exeName
-  })
-  if (\$running.Count -gt 0) { \$alreadyRunning = \$true }
-} catch {}
-
-if (-not \$alreadyRunning) {
-  \$candidates = @(
-    \$exePath,
-    (Join-Path \$installDir \$exeName),
-    (Join-Path \$env:ProgramFiles "Diễn viên MXH\\\$exeName"),
-    (Join-Path \$env:LOCALAPPDATA "Programs\\Diễn viên MXH\\\$exeName")
-  ) | Where-Object { \$_ -and (Test-Path -LiteralPath \$_) }
-  \$launchExe = \$candidates | Select-Object -First 1
-  if (\$launchExe) {
-    Write-UpdateLog "Relaunching updated app: \$launchExe"
-    Start-Process -FilePath \$launchExe -WorkingDirectory (Split-Path -Parent \$launchExe)
-  } else {
-    Write-UpdateLog "WARNING: Updated executable not found for relaunch!"
-  }
-} else {
-  Write-UpdateLog "App already relaunched by Inno Setup."
-}
-''';
-  }
-
-  /// Tạo script PowerShell nâng cấp Windows Portable ZIP (UTF-8 BOM, chống khóa file, tự mở lại app).
+  /// Tầng 2 Windows Setup (Dự phòng khi máy doanh nghiệp tắt WSH / `wscript.exe`):
+  /// CMD (.cmd, UTF-8 không BOM + `chcp 65001`) chạy qua `conhost.exe --headless cmd.exe /d /c call ...` (KHÔNG dùng PowerShell!).
   @visibleForTesting
-  static String buildWindowsPortableUpdateScript({
+  static String buildWindowsSetupCmdScript({
+    required int targetPid,
+    required String installerPath,
+    required String exePath,
+    required String installDir,
+    required String logFilePath,
+    required String readyMarkerPath,
+    String expectedVersion = '',
+    String currentVersionStr = '',
+  }) {
+    final cleanInstallDir = _winTrimTrailingSlash(installDir);
+    final exeName = _winBasename(exePath, 'agent_mxh_auto.exe');
+    final installerName = _winBasename(installerPath, 'MXH-Tu-Dong-Setup.exe');
+    final installerTmpName = _deriveInnoTmpProcessName(installerName);
+
+    return [
+      '@echo off',
+      'chcp 65001 >nul 2>&1',
+      'setlocal EnableExtensions DisableDelayedExpansion',
+      '',
+      'set "TARGET_PID=$targetPid"',
+      'set "INSTALLER=${_cmdSetEscape(installerPath)}"',
+      'set "INSTALLER_TMP=${_cmdSetEscape(installerTmpName)}"',
+      'set "INSTALL_DIR=${_cmdSetEscape(cleanInstallDir)}"',
+      'set "EXE_PATH=${_cmdSetEscape(exePath)}"',
+      'set "EXE_NAME=${_cmdSetEscape(exeName)}"',
+      'set "EXPECTED_VER=${_cmdSetEscape(expectedVersion.trim())}"',
+      'set "CURRENT_VER=${_cmdSetEscape(currentVersionStr.trim())}"',
+      'set "LOG_FILE=${_cmdSetEscape(logFilePath)}"',
+      'set "READY_MARKER=${_cmdSetEscape(readyMarkerPath)}"',
+      'set "INNO_KEY=$windowsInnoUninstallKey"',
+      '',
+      'for %%I in ("%LOG_FILE%") do if not exist "%%~dpI" mkdir "%%~dpI" >nul 2>&1',
+      'for %%I in ("%READY_MARKER%") do if not exist "%%~dpI" mkdir "%%~dpI" >nul 2>&1',
+      '(echo ready) > "%READY_MARKER%" 2>nul',
+      '',
+      'call :LOG "========================================"',
+      'call :LOG "Start Windows Setup auto-update (CMD): PID=%TARGET_PID% current=%CURRENT_VER% expected=%EXPECTED_VER%"',
+      'call :LOG "installer=%INSTALLER% installDir=%INSTALL_DIR% exePath=%EXE_PATH%"',
+      '',
+      'if not exist "%INSTALLER%" (',
+      '  call :LOG "ERROR: Installer file not found: %INSTALLER%"',
+      '  goto END_CLEANUP_SCRIPT',
+      ')',
+      '',
+      'set "SYS32=%SystemRoot%\\System32"',
+      'set "TASKLIST_BIN=%SYS32%\\tasklist.exe"',
+      'set "TASKKILL_BIN=%SYS32%\\taskkill.exe"',
+      'set "FIND_BIN=%SYS32%\\find.exe"',
+      'set "PING_BIN=%SYS32%\\ping.exe"',
+      'set "REG_BIN=%SYS32%\\reg.exe"',
+      '',
+      'set "BEFORE_EXE_SIG="',
+      'if exist "%EXE_PATH%" for %%F in ("%EXE_PATH%") do set "BEFORE_EXE_SIG=%%~tF|%%~zF"',
+      'set "BEFORE_APPSO_SIG="',
+      'if exist "%INSTALL_DIR%\\data\\app.so" for %%F in ("%INSTALL_DIR%\\data\\app.so") do set "BEFORE_APPSO_SIG=%%~tF|%%~zF"',
+      'set "BEFORE_REG_MATCHED=0"',
+      'if not "%EXPECTED_VER%"=="" call :CHECK_REG_BEFORE',
+      'call :LOG "Before signatures: exe=[%BEFORE_EXE_SIG%] appSo=[%BEFORE_APPSO_SIG%] regMatched=%BEFORE_REG_MATCHED%"',
+      '',
+      'rem 1. Wait for main PID to exit (max 12s, force-kill at 6s)',
+      'set /a WAIT_COUNT=0',
+      ':WAIT_MAIN',
+      'if "%TARGET_PID%"=="0" goto CLEAN_CHILDREN',
+      '"%TASKLIST_BIN%" /FI "PID eq %TARGET_PID%" /FO CSV /NH 2>nul | "%FIND_BIN%" /I """%TARGET_PID%""" >nul',
+      'if not "%ERRORLEVEL%"=="0" goto CLEAN_CHILDREN',
+      'set /a WAIT_COUNT+=1',
+      'if %WAIT_COUNT% EQU 6 call :FORCE_KILL_MAIN',
+      'if %WAIT_COUNT% GEQ 12 goto CLEAN_CHILDREN',
+      '"%PING_BIN%" -n 2 127.0.0.1 >nul',
+      'goto WAIT_MAIN',
+      '',
+      ':CLEAN_CHILDREN',
+      'call :LOG "Terminating lingering app processes..."',
+      '"%TASKKILL_BIN%" /F /IM "%EXE_NAME%" >nul 2>&1',
+      '"%PING_BIN%" -n 3 127.0.0.1 >nul',
+      '',
+      'rem 2. Run Inno Setup via start /wait (ShellExecuteEx handles UAC natively)',
+      'call :LOG "Running Inno Setup silent install..."',
+      'start "" /wait "%INSTALLER%" /SILENT /SUPPRESSMSGBOXES /NORESTART /SP- /CLOSEAPPLICATIONS /FORCECLOSEAPPLICATIONS /DIR="%INSTALL_DIR%"',
+      'set "INNO_EXIT=%ERRORLEVEL%"',
+      'call :LOG "Inno Setup start /wait returned: %INNO_EXIT%"',
+      '',
+      'rem Wait for any lingering Inno Setup .tmp child process',
+      'set /a TMP_WAIT=0',
+      ':WAIT_INNO_TMP',
+      'if "%INSTALLER_TMP%"=="" goto AFTER_INNO_WAIT',
+      '"%TASKLIST_BIN%" /FI "IMAGENAME eq %INSTALLER_TMP%" /FO CSV /NH 2>nul | "%FIND_BIN%" /I """%INSTALLER_TMP%""" >nul',
+      'if not "%ERRORLEVEL%"=="0" goto AFTER_INNO_WAIT',
+      'set /a TMP_WAIT+=1',
+      'if %TMP_WAIT% GEQ 180 goto AFTER_INNO_WAIT',
+      '"%PING_BIN%" -n 2 127.0.0.1 >nul',
+      'goto WAIT_INNO_TMP',
+      '',
+      ':AFTER_INNO_WAIT',
+      '"%PING_BIN%" -n 3 127.0.0.1 >nul',
+      'set "INSTALLED_OK=0"',
+      'call :VERIFY_INSTALLED',
+      'if "%INSTALLED_OK%"=="0" goto FALLBACK_INTERACTIVE',
+      '',
+      'rem 3. Verified updated installation -> check if app relaunched; otherwise launch it',
+      'call :LOG "Verified updated installation -> checking if app relaunched..."',
+      '"%PING_BIN%" -n 4 127.0.0.1 >nul',
+      '"%TASKLIST_BIN%" /FI "IMAGENAME eq %EXE_NAME%" /FO CSV /NH 2>nul | "%FIND_BIN%" /I """%EXE_NAME%""" >nul',
+      'if not "%ERRORLEVEL%"=="0" call :RELAUNCH_APP',
+      '"%PING_BIN%" -n 2 127.0.0.1 >nul',
+      'del /f /q "%INSTALLER%" >nul 2>&1',
+      'goto END_CLEANUP_SCRIPT',
+      '',
+      ':FALLBACK_INTERACTIVE',
+      'call :LOG "Silent install did not verify (exit=%INNO_EXIT%, expected=%EXPECTED_VER%) -> launching interactive installer UI"',
+      'start "" "%INSTALLER%"',
+      'if errorlevel 1 explorer.exe "%INSTALLER%"',
+      '',
+      ':END_CLEANUP_SCRIPT',
+      'if exist "%READY_MARKER%" del /f /q "%READY_MARKER%" >nul 2>&1',
+      'del /f /q "%~f0" >nul 2>&1',
+      'exit /b 0',
+      '',
+      ':FORCE_KILL_MAIN',
+      'call :LOG "Main PID %TARGET_PID% still alive after 6s -> taskkill /F /PID"',
+      '"%TASKKILL_BIN%" /F /PID %TARGET_PID% >nul 2>&1',
+      'goto :eof',
+      '',
+      ':CHECK_REG_BEFORE',
+      '"%REG_BIN%" query "HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\%INNO_KEY%" /v DisplayVersion 2>nul | "%FIND_BIN%" /I "%EXPECTED_VER%" >nul && set "BEFORE_REG_MATCHED=1"',
+      '"%REG_BIN%" query "HKCU\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\%INNO_KEY%" /v DisplayVersion 2>nul | "%FIND_BIN%" /I "%EXPECTED_VER%" >nul && set "BEFORE_REG_MATCHED=1"',
+      'goto :eof',
+      '',
+      ':VERIFY_INSTALLED',
+      'set "INSTALLED_OK=0"',
+      'set "CHECK_EXE="',
+      'if exist "%EXE_PATH%" set "CHECK_EXE=%EXE_PATH%"',
+      'if not defined CHECK_EXE if exist "%INSTALL_DIR%\\%EXE_NAME%" set "CHECK_EXE=%INSTALL_DIR%\\%EXE_NAME%"',
+      'if not defined CHECK_EXE if exist "%ProgramFiles%\\Diễn viên MXH\\%EXE_NAME%" set "CHECK_EXE=%ProgramFiles%\\Diễn viên MXH\\%EXE_NAME%"',
+      'if not defined CHECK_EXE if exist "%LOCALAPPDATA%\\Programs\\Diễn viên MXH\\%EXE_NAME%" set "CHECK_EXE=%LOCALAPPDATA%\\Programs\\Diễn viên MXH\\%EXE_NAME%"',
+      'if not defined CHECK_EXE (',
+      '  call :LOG "Verify: executable not found after Inno Setup!"',
+      '  goto :eof',
+      ')',
+      'if "%EXPECTED_VER%"=="" goto VERIFY_BY_SIG',
+      'if "%BEFORE_REG_MATCHED%"=="1" goto VERIFY_BY_SIG',
+      '"%REG_BIN%" query "HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\%INNO_KEY%" /v DisplayVersion 2>nul | "%FIND_BIN%" /I "%EXPECTED_VER%" >nul && set "INSTALLED_OK=1"',
+      '"%REG_BIN%" query "HKCU\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\%INNO_KEY%" /v DisplayVersion 2>nul | "%FIND_BIN%" /I "%EXPECTED_VER%" >nul && set "INSTALLED_OK=1"',
+      'if "%INSTALLED_OK%"=="1" (',
+      '  call :LOG "Verify: DisplayVersion %EXPECTED_VER% confirmed in Registry."',
+      '  goto :eof',
+      ')',
+      ':VERIFY_BY_SIG',
+      'set "AFTER_APPSO_SIG="',
+      'if exist "%INSTALL_DIR%\\data\\app.so" for %%F in ("%INSTALL_DIR%\\data\\app.so") do set "AFTER_APPSO_SIG=%%~tF|%%~zF"',
+      'set "AFTER_EXE_SIG="',
+      'if exist "%CHECK_EXE%" for %%F in ("%CHECK_EXE%") do set "AFTER_EXE_SIG=%%~tF|%%~zF"',
+      'call :LOG "Verify signatures: exe=[%AFTER_EXE_SIG%] appSo=[%AFTER_APPSO_SIG%] innoExit=%INNO_EXIT%"',
+      'if not "%INNO_EXIT%"=="0" goto :eof',
+      'if not "%AFTER_APPSO_SIG%"=="" if not "%AFTER_APPSO_SIG%"=="%BEFORE_APPSO_SIG%" set "INSTALLED_OK=1"',
+      'if not "%AFTER_EXE_SIG%"=="" if not "%AFTER_EXE_SIG%"=="%BEFORE_EXE_SIG%" set "INSTALLED_OK=1"',
+      'goto :eof',
+      '',
+      ':RELAUNCH_APP',
+      'set "LAUNCH_EXE="',
+      'if exist "%EXE_PATH%" set "LAUNCH_EXE=%EXE_PATH%"',
+      'if not defined LAUNCH_EXE if exist "%INSTALL_DIR%\\%EXE_NAME%" set "LAUNCH_EXE=%INSTALL_DIR%\\%EXE_NAME%"',
+      'if not defined LAUNCH_EXE if exist "%ProgramFiles%\\Diễn viên MXH\\%EXE_NAME%" set "LAUNCH_EXE=%ProgramFiles%\\Diễn viên MXH\\%EXE_NAME%"',
+      'if not defined LAUNCH_EXE if exist "%LOCALAPPDATA%\\Programs\\Diễn viên MXH\\%EXE_NAME%" set "LAUNCH_EXE=%LOCALAPPDATA%\\Programs\\Diễn viên MXH\\%EXE_NAME%"',
+      'if not defined LAUNCH_EXE (',
+      '  call :LOG "WARNING: Could not find updated executable to relaunch!"',
+      '  goto :eof',
+      ')',
+      'for %%F in ("%LAUNCH_EXE%") do set "LAUNCH_DIR=%%~dpF"',
+      'call :LOG "Relaunching updated app via start: %LAUNCH_EXE%"',
+      'start "" /D "%LAUNCH_DIR%" "%LAUNCH_EXE%"',
+      '"%PING_BIN%" -n 3 127.0.0.1 >nul',
+      '"%TASKLIST_BIN%" /FI "IMAGENAME eq %EXE_NAME%" /FO CSV /NH 2>nul | "%FIND_BIN%" /I """%EXE_NAME%""" >nul',
+      'if not "%ERRORLEVEL%"=="0" explorer.exe "%LAUNCH_EXE%"',
+      'goto :eof',
+      '',
+      ':LOG',
+      'setlocal EnableDelayedExpansion',
+      'set "LOG_MSG=%~1"',
+      '>> "!LOG_FILE!" echo [!DATE! !TIME!] !LOG_MSG!',
+      'endlocal',
+      'goto :eof',
+    ].join('\r\n');
+  }
+
+  /// Tầng 1 Windows Portable ZIP (VBScript UTF-16 LE BOM chạy bằng `wscript.exe //B //Nologo`, KHÔNG dùng PowerShell ẩn).
+  @visibleForTesting
+  static String buildWindowsPortableVbsScript({
     required int targetPid,
     required String sourceRootPath,
     required String stagingDirPath,
     required String currentAppDir,
     required String exePath,
     required String logFilePath,
+    required String readyMarkerPath,
   }) {
-    return '''
-\$ErrorActionPreference = 'SilentlyContinue'
-\$targetPid = $targetPid
-\$sourceRoot = ${_psQuote(sourceRootPath)}
-\$stagingDir = ${_psQuote(stagingDirPath)}
-\$currentAppDir = ${_psQuote(currentAppDir)}
-\$exePath = ${_psQuote(exePath)}
-\$logFile = ${_psQuote(logFilePath)}
+    final cleanSourceRoot = _winTrimTrailingSlash(sourceRootPath);
+    final cleanStagingDir = _winTrimTrailingSlash(stagingDirPath);
+    final cleanAppDir = _winTrimTrailingSlash(currentAppDir);
+    final exeName = _winBasename(exePath, 'agent_mxh_auto.exe');
 
-function Write-UpdateLog([string]\$msg) {
-  try {
-    \$ts = (Get-Date).ToString('yyyy-MM-dd HH:mm:ss')
-    Add-Content -LiteralPath \$logFile -Value "[\$ts] \$msg" -Encoding UTF8
-  } catch {}
-}
+    return [
+      'Option Explicit',
+      '',
+      'Dim fso, sh, shellApp, wmi',
+      'Set fso = CreateObject("Scripting.FileSystemObject")',
+      'Set sh = CreateObject("WScript.Shell")',
+      'Set shellApp = CreateObject("Shell.Application")',
+      'On Error Resume Next',
+      'Set wmi = GetObject("winmgmts:\\\\.\\root\\cimv2")',
+      'Err.Clear',
+      '',
+      'Dim targetPid, sourceRoot, stagingDir, currentAppDir, exePath, exeName, logFile, readyMarker, copyErrors',
+      'targetPid = $targetPid',
+      'sourceRoot = ${_vbsStringLiteral(cleanSourceRoot)}',
+      'stagingDir = ${_vbsStringLiteral(cleanStagingDir)}',
+      'currentAppDir = ${_vbsStringLiteral(cleanAppDir)}',
+      'exePath = ${_vbsStringLiteral(exePath)}',
+      'exeName = ${_vbsStringLiteral(exeName)}',
+      'logFile = ${_vbsStringLiteral(logFilePath)}',
+      'readyMarker = ${_vbsStringLiteral(readyMarkerPath)}',
+      'copyErrors = 0',
+      '',
+      'Function SafeStr(v)',
+      '    If IsNull(v) Or IsEmpty(v) Then',
+      '        SafeStr = ""',
+      '    Else',
+      '        SafeStr = CStr(v)',
+      '    End If',
+      'End Function',
+      '',
+      'Function SanitizeAscii(text)',
+      '    Dim i, ch, code, outStr',
+      '    outStr = ""',
+      '    For i = 1 To Len(text)',
+      '        ch = Mid(text, i, 1)',
+      '        code = AscW(ch)',
+      '        If code >= 32 And code <= 126 Then',
+      '            outStr = outStr & ch',
+      '        ElseIf code = 9 Then',
+      '            outStr = outStr & " "',
+      '        Else',
+      '            outStr = outStr & "?"',
+      '        End If',
+      '    Next',
+      '    SanitizeAscii = outStr',
+      'End Function',
+      '',
+      'Sub EnsureDir(dirPath)',
+      '    On Error Resume Next',
+      '    If dirPath = "" Then Exit Sub',
+      '    If fso.FolderExists(dirPath) Then Exit Sub',
+      '    Dim parentDir',
+      '    parentDir = fso.GetParentFolderName(dirPath)',
+      '    If parentDir <> "" And parentDir <> dirPath And Not fso.FolderExists(parentDir) Then',
+      '        EnsureDir parentDir',
+      '    End If',
+      '    fso.CreateFolder dirPath',
+      '    Err.Clear',
+      'End Sub',
+      '',
+      'Sub WriteReadyMarker()',
+      '    On Error Resume Next',
+      '    If readyMarker = "" Then Exit Sub',
+      '    EnsureDir fso.GetParentFolderName(readyMarker)',
+      '    Dim ts',
+      '    Set ts = fso.CreateTextFile(readyMarker, True)',
+      '    If Err.Number = 0 Then',
+      '        ts.WriteLine "ready"',
+      '        ts.Close',
+      '    End If',
+      '    Err.Clear',
+      'End Sub',
+      '',
+      'Sub LogMsg(msg)',
+      '    On Error Resume Next',
+      '    If logFile = "" Then Exit Sub',
+      '    EnsureDir fso.GetParentFolderName(logFile)',
+      '    Dim ts',
+      '    Set ts = fso.OpenTextFile(logFile, 8, True, 0)',
+      '    If Err.Number = 0 Then',
+      '        ts.WriteLine "[" & CStr(Now) & "] " & SanitizeAscii(CStr(msg))',
+      '        ts.Close',
+      '    End If',
+      '    Err.Clear',
+      'End Sub',
+      '',
+      'Function IsPidRunning(pidNum)',
+      '    On Error Resume Next',
+      '    IsPidRunning = False',
+      '    If pidNum <= 0 Or wmi Is Nothing Then Exit Function',
+      '    Dim col, proc',
+      '    Set col = wmi.ExecQuery("SELECT ProcessId FROM Win32_Process WHERE ProcessId=" & CStr(pidNum))',
+      '    If Err.Number <> 0 Then',
+      '        Err.Clear',
+      '        Exit Function',
+      '    End If',
+      '    For Each proc In col',
+      '        IsPidRunning = True',
+      '        Exit For',
+      '    Next',
+      '    Err.Clear',
+      'End Function',
+      '',
+      'Sub KillPid(pidNum)',
+      '    On Error Resume Next',
+      '    If pidNum <= 0 Or wmi Is Nothing Then Exit Sub',
+      '    Dim col, proc',
+      '    Set col = wmi.ExecQuery("SELECT * FROM Win32_Process WHERE ProcessId=" & CStr(pidNum))',
+      '    If Err.Number <> 0 Then',
+      '        Err.Clear',
+      '        Exit Sub',
+      '    End If',
+      '    For Each proc In col',
+      '        proc.Terminate',
+      '    Next',
+      '    Err.Clear',
+      'End Sub',
+      '',
+      'Function IsNameRunning(procName)',
+      '    On Error Resume Next',
+      '    IsNameRunning = False',
+      '    If procName = "" Or wmi Is Nothing Then Exit Function',
+      '    Dim safeName, col, proc',
+      '    safeName = Replace(procName, "\'", "\'\'")',
+      '    Set col = wmi.ExecQuery("SELECT ProcessId FROM Win32_Process WHERE Name=\'" & safeName & "\'")',
+      '    If Err.Number <> 0 Then',
+      '        Err.Clear',
+      '        Exit Function',
+      '    End If',
+      '    For Each proc In col',
+      '        IsNameRunning = True',
+      '        Exit For',
+      '    Next',
+      '    Err.Clear',
+      'End Function',
+      '',
+      'Sub KillByName(procName)',
+      '    On Error Resume Next',
+      '    If procName = "" Or wmi Is Nothing Then Exit Sub',
+      '    Dim safeName, col, proc',
+      '    safeName = Replace(procName, "\'", "\'\'")',
+      '    Set col = wmi.ExecQuery("SELECT * FROM Win32_Process WHERE Name=\'" & safeName & "\'")',
+      '    If Err.Number <> 0 Then',
+      '        Err.Clear',
+      '        Exit Sub',
+      '    End If',
+      '    For Each proc In col',
+      '        proc.Terminate',
+      '    Next',
+      '    Err.Clear',
+      'End Sub',
+      '',
+      'Sub KillProcessesInDir(dirPath)',
+      '    On Error Resume Next',
+      '    If dirPath = "" Or wmi Is Nothing Then Exit Sub',
+      '    Dim normDir, col, proc, ep',
+      '    normDir = LCase(dirPath)',
+      '    If Right(normDir, 1) <> "\\" Then normDir = normDir & "\\"',
+      '    Set col = wmi.ExecQuery("SELECT ProcessId, ExecutablePath FROM Win32_Process WHERE ExecutablePath IS NOT NULL")',
+      '    If Err.Number <> 0 Then',
+      '        Err.Clear',
+      '        Exit Sub',
+      '    End If',
+      '    For Each proc In col',
+      '        ep = LCase(SafeStr(proc.ExecutablePath))',
+      '        If ep <> "" And Left(ep, Len(normDir)) = normDir Then',
+      '            proc.Terminate',
+      '        End If',
+      '    Next',
+      '    Err.Clear',
+      'End Sub',
+      '',
+      'Sub CopyTree(srcDir, dstDir)',
+      '    On Error Resume Next',
+      '    EnsureDir dstDir',
+      '    Dim srcFolder, f, subF, dstFile, attempt, copied',
+      '    Set srcFolder = fso.GetFolder(srcDir)',
+      '    If Err.Number <> 0 Then',
+      '        LogMsg "CopyTree GetFolder error: " & Err.Description',
+      '        copyErrors = copyErrors + 1',
+      '        Err.Clear',
+      '        Exit Sub',
+      '    End If',
+      '    For Each f In srcFolder.Files',
+      '        dstFile = dstDir & "\\" & f.Name',
+      '        copied = False',
+      '        For attempt = 1 To 6',
+      '            Err.Clear',
+      '            fso.CopyFile f.Path, dstFile, True',
+      '            If Err.Number = 0 Then',
+      '                copied = True',
+      '                Exit For',
+      '            End If',
+      '            WScript.Sleep 400',
+      '        Next',
+      '        If Not copied Then',
+      '            LogMsg "CopyFile failed: " & f.Name & " (" & Err.Description & ")"',
+      '            copyErrors = copyErrors + 1',
+      '            Err.Clear',
+      '        End If',
+      '    Next',
+      '    For Each subF In srcFolder.SubFolders',
+      '        CopyTree subF.Path, dstDir & "\\" & subF.Name',
+      '    Next',
+      'End Sub',
+      '',
+      'Sub CleanupSelf()',
+      '    On Error Resume Next',
+      '    If readyMarker <> "" And fso.FileExists(readyMarker) Then fso.DeleteFile readyMarker, True',
+      '    If stagingDir <> "" And fso.FolderExists(stagingDir) Then fso.DeleteFolder stagingDir, True',
+      '    If fso.FileExists(WScript.ScriptFullName) Then fso.DeleteFile WScript.ScriptFullName, True',
+      '    Err.Clear',
+      'End Sub',
+      '',
+      'WriteReadyMarker',
+      'LogMsg "========================================"',
+      'LogMsg "Start Windows Portable auto-update (VBS): PID=" & CStr(targetPid)',
+      'LogMsg "sourceRoot=" & sourceRoot & " currentAppDir=" & currentAppDir',
+      '',
+      'Dim waitStep',
+      'If wmi Is Nothing Then',
+      '    WScript.Sleep 2500',
+      'Else',
+      '    For waitStep = 1 To 24',
+      '        If Not IsPidRunning(targetPid) Then Exit For',
+      '        If waitStep = 12 Then KillPid targetPid',
+      '        WScript.Sleep 500',
+      '    Next',
+      'End If',
+      '',
+      'KillByName exeName',
+      'KillProcessesInDir currentAppDir',
+      'WScript.Sleep 1200',
+      '',
+      'CopyTree sourceRoot, currentAppDir',
+      'LogMsg "Portable copy completed with copyErrors=" & CStr(copyErrors)',
+      '',
+      'Dim relaunchErr',
+      'If fso.FileExists(exePath) Then',
+      '    LogMsg "Relaunching Portable app via ShellExecute: " & exePath',
+      '    relaunchErr = 0',
+      '    On Error Resume Next',
+      '    shellApp.ShellExecute exePath, "", currentAppDir, "open", 1',
+      '    relaunchErr = Err.Number',
+      '    If relaunchErr <> 0 Then Err.Clear',
+      '    WScript.Sleep 2500',
+      '    If relaunchErr <> 0 Or ((Not (wmi Is Nothing)) And (Not IsNameRunning(exeName))) Then',
+      '        sh.Run """" & exePath & """", 1, False',
+      '        Err.Clear',
+      '    End If',
+      'Else',
+      '    LogMsg "WARNING: Portable executable not found: " & exePath',
+      'End If',
+      '',
+      'WScript.Sleep 1500',
+      'CleanupSelf',
+      'WScript.Quit 0',
+    ].join('\r\n');
+  }
 
-Write-UpdateLog "=== Start Windows Portable Update ==="
-for (\$i = 0; \$i -lt 50; \$i++) {
-  if (-not (Get-Process -Id \$targetPid -ErrorAction SilentlyContinue)) { break }
-  if (\$i -eq 25) { Stop-Process -Id \$targetPid -Force -ErrorAction SilentlyContinue }
-  Start-Sleep -Milliseconds 400
-}
-for (\$pass = 0; \$pass -lt 6; \$pass++) {
-  \$locked = @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object {
-    \$_.ProcessId -ne \$PID -and \$_.ExecutablePath -and \$_.ExecutablePath.StartsWith(\$currentAppDir, [System.StringComparison]::OrdinalIgnoreCase)
-  })
-  if (\$locked.Count -eq 0) { break }
-  foreach (\$lp in \$locked) { Stop-Process -Id \$lp.ProcessId -Force -ErrorAction SilentlyContinue }
-  Start-Sleep -Milliseconds 500
-}
-Start-Sleep -Milliseconds 600
-Copy-Item -Path (Join-Path \$sourceRoot '*') -Destination \$currentAppDir -Recurse -Force
-Write-UpdateLog "Copied files from \$sourceRoot to \$currentAppDir"
-if (Test-Path -LiteralPath \$exePath) {
-  Start-Process -FilePath \$exePath -WorkingDirectory \$currentAppDir
-  Write-UpdateLog "Relaunched \$exePath"
-}
-Remove-Item -LiteralPath \$stagingDir -Recurse -Force -ErrorAction SilentlyContinue
-''';
+  /// Tầng 2 Windows Portable ZIP (CMD chạy qua `conhost.exe --headless cmd.exe`, KHÔNG dùng PowerShell).
+  @visibleForTesting
+  static String buildWindowsPortableCmdScript({
+    required int targetPid,
+    required String sourceRootPath,
+    required String stagingDirPath,
+    required String currentAppDir,
+    required String exePath,
+    required String logFilePath,
+    required String readyMarkerPath,
+  }) {
+    final cleanSourceRoot = _winTrimTrailingSlash(sourceRootPath);
+    final cleanStagingDir = _winTrimTrailingSlash(stagingDirPath);
+    final cleanAppDir = _winTrimTrailingSlash(currentAppDir);
+    final exeName = _winBasename(exePath, 'agent_mxh_auto.exe');
+
+    return [
+      '@echo off',
+      'chcp 65001 >nul 2>&1',
+      'setlocal EnableExtensions DisableDelayedExpansion',
+      '',
+      'set "TARGET_PID=$targetPid"',
+      'set "SOURCE_ROOT=${_cmdSetEscape(cleanSourceRoot)}"',
+      'set "STAGING_DIR=${_cmdSetEscape(cleanStagingDir)}"',
+      'set "CURRENT_APP_DIR=${_cmdSetEscape(cleanAppDir)}"',
+      'set "EXE_PATH=${_cmdSetEscape(exePath)}"',
+      'set "EXE_NAME=${_cmdSetEscape(exeName)}"',
+      'set "LOG_FILE=${_cmdSetEscape(logFilePath)}"',
+      'set "READY_MARKER=${_cmdSetEscape(readyMarkerPath)}"',
+      '',
+      'for %%I in ("%LOG_FILE%") do if not exist "%%~dpI" mkdir "%%~dpI" >nul 2>&1',
+      'for %%I in ("%READY_MARKER%") do if not exist "%%~dpI" mkdir "%%~dpI" >nul 2>&1',
+      '(echo ready) > "%READY_MARKER%" 2>nul',
+      '',
+      'set "SYS32=%SystemRoot%\\System32"',
+      'set "TASKLIST_BIN=%SYS32%\\tasklist.exe"',
+      'set "TASKKILL_BIN=%SYS32%\\taskkill.exe"',
+      'set "FIND_BIN=%SYS32%\\find.exe"',
+      'set "PING_BIN=%SYS32%\\ping.exe"',
+      'set "ROBOCOPY_BIN=%SYS32%\\robocopy.exe"',
+      'set "XCOPY_BIN=%SYS32%\\xcopy.exe"',
+      '',
+      'set /a WAIT_COUNT=0',
+      ':WAIT_MAIN',
+      'if "%TARGET_PID%"=="0" goto DO_COPY',
+      '"%TASKLIST_BIN%" /FI "PID eq %TARGET_PID%" /FO CSV /NH 2>nul | "%FIND_BIN%" /I """%TARGET_PID%""" >nul',
+      'if not "%ERRORLEVEL%"=="0" goto DO_COPY',
+      'set /a WAIT_COUNT+=1',
+      'if %WAIT_COUNT% EQU 6 "%TASKKILL_BIN%" /F /PID %TARGET_PID% >nul 2>&1',
+      'if %WAIT_COUNT% GEQ 12 goto DO_COPY',
+      '"%PING_BIN%" -n 2 127.0.0.1 >nul',
+      'goto WAIT_MAIN',
+      '',
+      ':DO_COPY',
+      '"%TASKKILL_BIN%" /F /IM "%EXE_NAME%" >nul 2>&1',
+      '"%PING_BIN%" -n 3 127.0.0.1 >nul',
+      'if exist "%ROBOCOPY_BIN%" (',
+      '  "%ROBOCOPY_BIN%" "%SOURCE_ROOT%" "%CURRENT_APP_DIR%" /E /IS /IT /R:5 /W:1 >nul 2>&1',
+      ') else (',
+      '  "%XCOPY_BIN%" "%SOURCE_ROOT%\\*" "%CURRENT_APP_DIR%\\" /E /Y /I /H /R >nul 2>&1',
+      ')',
+      'if exist "%EXE_PATH%" (',
+      '  start "" /D "%CURRENT_APP_DIR%" "%EXE_PATH%"',
+      '  "%PING_BIN%" -n 3 127.0.0.1 >nul',
+      '  "%TASKLIST_BIN%" /FI "IMAGENAME eq %EXE_NAME%" /FO CSV /NH 2>nul | "%FIND_BIN%" /I """%EXE_NAME%""" >nul',
+      '  if not "%ERRORLEVEL%"=="0" explorer.exe "%EXE_PATH%"',
+      ')',
+      'if exist "%STAGING_DIR%" rmdir /s /q "%STAGING_DIR%" >nul 2>&1',
+      'if exist "%READY_MARKER%" del /f /q "%READY_MARKER%" >nul 2>&1',
+      'del /f /q "%~f0" >nul 2>&1',
+      'exit /b 0',
+    ].join('\r\n');
+  }
+
+  void _appendWindowsUpdateLog(File logFile, String message) {
+    try {
+      if (!logFile.parent.existsSync()) {
+        logFile.parent.createSync(recursive: true);
+      }
+      final ts = DateTime.now().toIso8601String();
+      logFile.writeAsStringSync('[$ts] [Dart] $message\r\n', mode: FileMode.append, flush: true);
+    } catch (_) {}
+  }
+
+  /// Khởi chạy tiến trình hỗ trợ tách biệt trên Windows và xác nhận tệp cờ `readyMarkerFile` xuất hiện
+  /// (chống trường hợp Windows Defender hoặc Group Policy chặn âm thầm khiến app tự tắt mà không cài).
+  Future<bool> _spawnWindowsHelperAndConfirmReady({
+    required String executable,
+    required List<String> arguments,
+    required File readyMarkerFile,
+    required File logFile,
+    required String tierLabel,
+    Duration timeout = const Duration(milliseconds: 1600),
+  }) async {
+    try {
+      if (readyMarkerFile.existsSync()) {
+        try {
+          readyMarkerFile.deleteSync();
+        } catch (_) {}
+      }
+      final proc = await Process.start(
+        executable,
+        arguments,
+        mode: ProcessStartMode.detached,
+      );
+      _appendWindowsUpdateLog(logFile, '$tierLabel spawned (pid=${proc.pid}): $executable');
+
+      final deadline = DateTime.now().add(timeout);
+      while (DateTime.now().isBefore(deadline)) {
+        if (readyMarkerFile.existsSync()) {
+          _appendWindowsUpdateLog(logFile, '$tierLabel confirmed active via ready marker.');
+          return true;
+        }
+        await Future<void>.delayed(const Duration(milliseconds: 50));
+      }
+      _appendWindowsUpdateLog(
+        logFile,
+        '$tierLabel did not confirm ready within ${timeout.inMilliseconds}ms -> falling back to next tier.',
+      );
+      return false;
+    } catch (e) {
+      _appendWindowsUpdateLog(logFile, '$tierLabel spawn failed: $e');
+      return false;
+    }
   }
 
   /// Tạo cặp script cập nhật `.deb` trên Ubuntu/Debian:
@@ -1717,56 +2681,215 @@ fi
     final kind = packageKind ?? classifyAssetForPlatform(p.basename(downloadedFile.path), _resolvePlatformKey())?.kind;
     final updatesRoot = resolveUpdatesDirectory();
 
-    // 1. WINDOWS
+    // 1. WINDOWS (3 tầng không phụ thuộc PowerShell ẩn: wscript.exe UTF-16 LE BOM -> conhost.exe --headless cmd.exe -> chạy trực tiếp bộ cài)
     if (Platform.isWindows) {
       final exePath = Platform.resolvedExecutable;
       final currentAppDir = p.dirname(exePath);
-      final logPath = p.join(updatesRoot.path, 'update-windows.log');
+      final logFile = File(p.join(updatesRoot.path, 'update-windows.log'));
+      final resolvedExpectedVer = (expectedVersion != null && expectedVersion.trim().isNotEmpty)
+          ? expectedVersion.trim()
+          : (extractVersionFromFileName(p.basename(downloadedFile.path))?.version ?? '');
+      final ts = DateTime.now().millisecondsSinceEpoch;
+      final sysRoot = Platform.environment['SystemRoot'] ?? r'C:\Windows';
+      final sys32 = p.join(sysRoot, 'System32');
+      final wscriptExe = p.join(sys32, 'wscript.exe');
+      final conhostExe = p.join(sys32, 'conhost.exe');
+      final fullCmdExe = p.join(sys32, 'cmd.exe');
+      final comSpec = Platform.environment['ComSpec'];
+      final cmdBin = (comSpec != null && comSpec.trim().isNotEmpty && File(comSpec).existsSync())
+          ? comSpec
+          : (File(fullCmdExe).existsSync() ? fullCmdExe : 'cmd.exe');
 
       if (kind == 'windows_setup' || lower.endsWith('.exe')) {
-        final scriptFile = File(p.join(downloadedFile.parent.path, 'apply_setup_update.ps1'));
-        final psScript = buildWindowsSetupUpdateScript(
-          targetPid: pid,
-          installerPath: downloadedFile.path,
-          exePath: exePath,
-          installDir: currentAppDir,
-          logFilePath: logPath,
+        _appendWindowsUpdateLog(
+          logFile,
+          'Preparing Windows Setup update: file=${downloadedFile.path} current=$currentVersion expected=$resolvedExpectedVer',
         );
-        await writeUtf8BomFile(scriptFile, psScript);
-        await Process.start(
-          'powershell.exe',
-          ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden', '-File', scriptFile.path],
-          mode: ProcessStartMode.detached,
-        );
+        bool helperLaunched = false;
+
+        // Tầng 1 (Ưu tiên tuyệt đối): wscript.exe + VBScript UTF-16 LE BOM (COM/WMI thuần, không terminal, không PowerShell)
+        if (File(wscriptExe).existsSync()) {
+          final vbsFile = File(p.join(downloadedFile.parent.path, 'apply_setup_update_$ts.vbs'));
+          final readyFile = File(p.join(downloadedFile.parent.path, 'vbs_ready_$ts.ok'));
+          final vbsScript = buildWindowsSetupVbsScript(
+            targetPid: pid,
+            installerPath: downloadedFile.path,
+            exePath: exePath,
+            installDir: currentAppDir,
+            logFilePath: logFile.path,
+            readyMarkerPath: readyFile.path,
+            expectedVersion: resolvedExpectedVer,
+            currentVersionStr: currentVersion,
+          );
+          await writeUtf16LeBomFile(vbsFile, vbsScript);
+          helperLaunched = await _spawnWindowsHelperAndConfirmReady(
+            executable: wscriptExe,
+            arguments: ['//B', '//Nologo', vbsFile.path],
+            readyMarkerFile: readyFile,
+            logFile: logFile,
+            tierLabel: 'Tier 1 (wscript.exe VBS)',
+          );
+          if (!helperLaunched) {
+            try {
+              if (vbsFile.existsSync()) vbsFile.deleteSync();
+              if (readyFile.existsSync()) readyFile.deleteSync();
+            } catch (_) {}
+          }
+        }
+
+        // Tầng 2 (Dự phòng khi WSH bị tắt bởi GPO): conhost.exe --headless cmd.exe (KHÔNG PowerShell)
+        if (!helperLaunched && File(conhostExe).existsSync()) {
+          final cmdFile = File(p.join(downloadedFile.parent.path, 'apply_setup_update_$ts.cmd'));
+          final readyFile = File(p.join(downloadedFile.parent.path, 'cmd_ready_$ts.ok'));
+          final cmdScript = buildWindowsSetupCmdScript(
+            targetPid: pid,
+            installerPath: downloadedFile.path,
+            exePath: exePath,
+            installDir: currentAppDir,
+            logFilePath: logFile.path,
+            readyMarkerPath: readyFile.path,
+            expectedVersion: resolvedExpectedVer,
+            currentVersionStr: currentVersion,
+          );
+          await writeUtf8CrlfFile(cmdFile, cmdScript);
+          helperLaunched = await _spawnWindowsHelperAndConfirmReady(
+            executable: conhostExe,
+            arguments: ['--headless', cmdBin, '/d', '/c', 'call', cmdFile.path],
+            readyMarkerFile: readyFile,
+            logFile: logFile,
+            tierLabel: 'Tier 2 (conhost.exe --headless cmd.exe)',
+          );
+          if (!helperLaunched) {
+            try {
+              if (cmdFile.existsSync()) cmdFile.deleteSync();
+              if (readyFile.existsSync()) readyFile.deleteSync();
+            } catch (_) {}
+          }
+        }
+
+        // Tầng 3 (Dự phòng tối hậu): mở thẳng bộ cài Inno Setup (có tiến trình GUI / UAC trực tiếp)
+        if (!helperLaunched) {
+          _appendWindowsUpdateLog(logFile, 'Tier 3 fallback: launching installer directly via shell/explorer.');
+          try {
+            await Process.start(
+              downloadedFile.path,
+              [
+                '/SILENT',
+                '/SUPPRESSMSGBOXES',
+                '/NORESTART',
+                '/SP-',
+                '/CLOSEAPPLICATIONS',
+                '/FORCECLOSEAPPLICATIONS',
+                '/DIR=$currentAppDir',
+              ],
+              mode: ProcessStartMode.detached,
+              runInShell: true,
+            );
+            helperLaunched = true;
+          } catch (e) {
+            _appendWindowsUpdateLog(logFile, 'Tier 3 direct shell launch failed: $e -> trying explorer.exe');
+            try {
+              await Process.start(
+                'explorer.exe',
+                [downloadedFile.path],
+                mode: ProcessStartMode.detached,
+              );
+              helperLaunched = true;
+            } catch (e2) {
+              _appendWindowsUpdateLog(logFile, 'Tier 3 explorer.exe failed: $e2');
+              return AppUpdateInstallResult(
+                started: false,
+                shouldExitApp: false,
+                message: 'Không thể tự khởi chạy bộ cài đặt Windows. Hãy mở thủ công tệp đã tải tại: ${downloadedFile.path}',
+              );
+            }
+          }
+        }
+
         return const AppUpdateInstallResult(
           started: true,
           shouldExitApp: true,
-          message: 'Đang chạy trình cài đặt phiên bản mới (xác nhận UAC nếu hệ thống hỏi), ứng dụng sẽ tự mở lại sau ít giây...',
+          message: 'Đang chạy trình cài đặt phiên bản mới (chọn Yes nếu Windows hỏi UAC), ứng dụng sẽ tự mở lại sau ít giây...',
         );
       }
 
       if (kind == 'windows_portable' || lower.endsWith('.zip')) {
-        final stagingDir = Directory(p.join(downloadedFile.parent.path, 'staging_win'));
+        _appendWindowsUpdateLog(logFile, 'Preparing Windows Portable update: file=${downloadedFile.path}');
+        final stagingDir = Directory(p.join(downloadedFile.parent.path, 'staging_win_$ts'));
         if (stagingDir.existsSync()) stagingDir.deleteSync(recursive: true);
         stagingDir.createSync(recursive: true);
 
         await extractFileToDisk(downloadedFile.path, stagingDir.path);
         final sourceRoot = _resolveExtractedBundleRoot(stagingDir, 'agent_mxh_auto.exe');
-        final scriptFile = File(p.join(downloadedFile.parent.path, 'apply_portable_update.ps1'));
-        final psScript = buildWindowsPortableUpdateScript(
-          targetPid: pid,
-          sourceRootPath: sourceRoot.path,
-          stagingDirPath: stagingDir.path,
-          currentAppDir: currentAppDir,
-          exePath: exePath,
-          logFilePath: logPath,
-        );
-        await writeUtf8BomFile(scriptFile, psScript);
-        await Process.start(
-          'powershell.exe',
-          ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden', '-File', scriptFile.path],
-          mode: ProcessStartMode.detached,
-        );
+        bool helperLaunched = false;
+
+        if (File(wscriptExe).existsSync()) {
+          final vbsFile = File(p.join(downloadedFile.parent.path, 'apply_portable_update_$ts.vbs'));
+          final readyFile = File(p.join(downloadedFile.parent.path, 'vbs_port_ready_$ts.ok'));
+          final vbsScript = buildWindowsPortableVbsScript(
+            targetPid: pid,
+            sourceRootPath: sourceRoot.path,
+            stagingDirPath: stagingDir.path,
+            currentAppDir: currentAppDir,
+            exePath: exePath,
+            logFilePath: logFile.path,
+            readyMarkerPath: readyFile.path,
+          );
+          await writeUtf16LeBomFile(vbsFile, vbsScript);
+          helperLaunched = await _spawnWindowsHelperAndConfirmReady(
+            executable: wscriptExe,
+            arguments: ['//B', '//Nologo', vbsFile.path],
+            readyMarkerFile: readyFile,
+            logFile: logFile,
+            tierLabel: 'Tier 1 Portable (wscript.exe VBS)',
+          );
+          if (!helperLaunched) {
+            try {
+              if (vbsFile.existsSync()) vbsFile.deleteSync();
+              if (readyFile.existsSync()) readyFile.deleteSync();
+            } catch (_) {}
+          }
+        }
+
+        if (!helperLaunched && File(conhostExe).existsSync()) {
+          final cmdFile = File(p.join(downloadedFile.parent.path, 'apply_portable_update_$ts.cmd'));
+          final readyFile = File(p.join(downloadedFile.parent.path, 'cmd_port_ready_$ts.ok'));
+          final cmdScript = buildWindowsPortableCmdScript(
+            targetPid: pid,
+            sourceRootPath: sourceRoot.path,
+            stagingDirPath: stagingDir.path,
+            currentAppDir: currentAppDir,
+            exePath: exePath,
+            logFilePath: logFile.path,
+            readyMarkerPath: readyFile.path,
+          );
+          await writeUtf8CrlfFile(cmdFile, cmdScript);
+          helperLaunched = await _spawnWindowsHelperAndConfirmReady(
+            executable: conhostExe,
+            arguments: ['--headless', cmdBin, '/d', '/c', 'call', cmdFile.path],
+            readyMarkerFile: readyFile,
+            logFile: logFile,
+            tierLabel: 'Tier 2 Portable (conhost.exe --headless cmd.exe)',
+          );
+          if (!helperLaunched) {
+            try {
+              if (cmdFile.existsSync()) cmdFile.deleteSync();
+              if (readyFile.existsSync()) readyFile.deleteSync();
+            } catch (_) {}
+          }
+        }
+
+        if (!helperLaunched) {
+          try {
+            await Process.start('explorer.exe', [sourceRoot.path], mode: ProcessStartMode.detached);
+          } catch (_) {}
+          return AppUpdateInstallResult(
+            started: false,
+            shouldExitApp: false,
+            message: 'Đã giải nén bản Portable mới tại ${sourceRoot.path}. Hãy tắt ứng dụng rồi chép đè vào $currentAppDir.',
+          );
+        }
+
         return const AppUpdateInstallResult(
           started: true,
           shouldExitApp: true,
