@@ -23,6 +23,7 @@ jobs:
       - name: Set up Flutter
         uses: subosito/flutter-action@v2
         with:
+          flutter-version: '3.44.2'
           channel: 'stable'
           cache: true
 
@@ -47,7 +48,8 @@ jobs:
           echo "APP_VERSION=$appVer" >> $env:GITHUB_ENV
           echo "APP_BUILD_NUMBER=$appBuild" >> $env:GITHUB_ENV
           if (Test-Path "build\symbols\windows") { Remove-Item -Recurse -Force "build\symbols\windows" }
-          flutter build windows --release --obfuscate --split-debug-info=build/symbols/windows --dart-define=APP_VERSION=$appVer --dart-define=APP_BUILD_NUMBER=$appBuild
+          flutter build windows --release --obfuscate --split-debug-info=build/symbols/windows "--dart-define=APP_VERSION=$appVer" "--dart-define=APP_BUILD_NUMBER=$appBuild"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           # Xóa các tệp debug .pdb nếu có trong thư mục Release để không đóng gói vào bộ cài .exe
           Get-ChildItem -Path "build\windows\x64\runner\Release" -Filter "*.pdb" -Recurse -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue
 
