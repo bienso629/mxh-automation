@@ -865,7 +865,7 @@ class SmartAutoClickerService {
   }) async {
     final deadline = DateTime.now().add(timeout);
     final startedAt = DateTime.now();
-    bool attemptedDialogTap = false;
+    int dialogTapAttempts = 0;
 
     while (DateTime.now().isBefore(deadline)) {
       final status = await readRemoteStatusFile(
@@ -877,10 +877,11 @@ class SmartAutoClickerService {
         return status;
       }
 
+      final elapsedMs = DateTime.now().difference(startedAt).inMilliseconds;
       if (autoTapMediaProjectionDialog &&
-          !attemptedDialogTap &&
-          DateTime.now().difference(startedAt) >= const Duration(milliseconds: 4000)) {
-        attemptedDialogTap = true;
+          ((dialogTapAttempts == 0 && elapsedMs >= 2200) ||
+              (dialogTapAttempts == 1 && elapsedMs >= 6000))) {
+        dialogTapAttempts++;
         await _tryAutoConfirmMediaProjectionDialog(adbExe: adbExe, serial: serial);
       }
 
@@ -889,27 +890,31 @@ class SmartAutoClickerService {
     return null;
   }
 
-  /// Fallback tự động bấm "Start now" / "Bắt đầu ngay" trên Android 14+ CHỈ KHI cửa sổ đang focus THỰC SỰ là
-  /// hộp thoại xin quyền quay màn hình `MediaProjectionPermissionActivity`.
-  /// Bắt buộc kiểm tra `dumpsys window displays` trước để TUYỆT ĐỐI KHÔNG gọi `uiautomator dump` oan
-  /// (vì `uiautomator dump` trên Android 10-16 sẽ ngắt ngang `SmartAutoClickerService` ngay giữa lúc đang khởi chạy -> gây `START_TIMEOUT`!).
+  /// Fallback tự động bấm "Start now" / "Bắt đầu ngay" trên Android 9 (LDPlayer 9) tới Android 16 CHỈ KHI
+  /// cửa sổ đang focus THỰC SỰ là hộp thoại xin quyền quay màn hình `MediaProjectionPermissionActivity`.
+  /// Kiểm tra cả `dumpsys window windows` (Android 7-9 / LDPlayer 9) lẫn `dumpsys window displays` (Android 10-16)
+  /// trước để TUYỆT ĐỐI KHÔNG gọi `uiautomator dump` oan làm ngắt ngang `SmartAutoClickerService`.
   Future<bool> _tryAutoConfirmMediaProjectionDialog({
     required String adbExe,
     required String serial,
   }) async {
     try {
-      final winRes = await _runCommand(adbExe, [
-        '-s',
-        serial,
-        'shell',
-        'dumpsys',
-        'window',
-        'displays',
-      ]);
-      final winOut = winRes.stdout.toString().toLowerCase();
-      final hasProjectionDialogWindow = winOut.contains('mediaprojectionpermissionactivity') ||
-          winOut.contains('mediaprojection') ||
-          winOut.contains('screenrecordpermission');
+      bool hasProjectionDialogWindow = false;
+      for (final dumpArgs in const [
+        ['shell', 'dumpsys', 'window', 'displays'],
+        ['shell', 'dumpsys', 'window', 'windows'],
+        ['shell', 'dumpsys', 'activity', 'activities'],
+      ]) {
+        final winRes = await _runCommand(adbExe, ['-s', serial, ...dumpArgs]);
+        final winOut = winRes.stdout.toString().toLowerCase();
+        if (winOut.contains('mediaprojectionpermissionactivity') ||
+            winOut.contains('screenrecordpermission') ||
+            (winOut.contains('mediaprojection') &&
+                (winOut.contains('mcurrentfocus') || winOut.contains('mresumedactivity')))) {
+          hasProjectionDialogWindow = true;
+          break;
+        }
+      }
       if (!hasProjectionDialogWindow) {
         return false;
       }
@@ -928,12 +933,33 @@ class SmartAutoClickerService {
           lowerXml.contains('start now') ||
           lowerXml.contains('bắt đầu ngay') ||
           lowerXml.contains('ghi hoặc truyền') ||
+          lowerXml.contains('capture') ||
           lowerXml.contains('cast');
       if (!looksLikeProjectionDialog) return false;
 
-      // Tìm nút xác nhận (button1 hoặc text Start now / Start recording / Start / Bắt đầu ngay)
       final nodeRegex = RegExp(r'<node\b[^>]*>', caseSensitive: false);
       final boundsRegex = RegExp(r'bounds="\[(\d+),(\d+)\]\[(\d+),(\d+)\]"');
+
+      // Trên Android 9 (LDPlayer 9), hộp thoại có ô "Không hiển thị lại / Don't show again" -> tích luôn cho các lần sau
+      for (final m in nodeRegex.allMatches(xml)) {
+        final nodeTag = m.group(0) ?? '';
+        final lowerTag = nodeTag.toLowerCase();
+        final isRememberCheckbox = (lowerTag.contains('resource-id="com.android.systemui:id/remember"') ||
+                lowerTag.contains("don't show again") ||
+                lowerTag.contains('không hiển thị lại')) &&
+            lowerTag.contains('checked="false"');
+        if (!isRememberCheckbox) continue;
+        final b = boundsRegex.firstMatch(nodeTag);
+        if (b != null) {
+          final cx = ((int.parse(b.group(1)!) + int.parse(b.group(3)!)) / 2).round();
+          final cy = ((int.parse(b.group(2)!) + int.parse(b.group(4)!)) / 2).round();
+          await _runCommand(adbExe, ['-s', serial, 'shell', 'input', 'tap', '$cx', '$cy']);
+          await Future.delayed(const Duration(milliseconds: 200));
+          break;
+        }
+      }
+
+      // Tìm nút xác nhận (button1 hoặc text Start now / Start recording / Start / Bắt đầu ngay)
       for (final m in nodeRegex.allMatches(xml)) {
         final nodeTag = m.group(0) ?? '';
         final lowerTag = nodeTag.toLowerCase();
@@ -2037,63 +2063,33 @@ class SmartAutoClickerService {
         } catch (_) {}
       }
 
+      bool usedBootstrapScenario = false;
       if (effectiveBackupZip.isEmpty &&
           effectiveScenarioId == null &&
           !alreadyPresentOnDevice &&
           autoLearnIfMissing) {
-        onStatus?.call('Thiết bị chưa có kịch bản cho ${spec.displayName} — AI đang tự học giao diện để nạp kiến thức...');
-        final builder = SmartScenarioBuilderService(clickerService: this);
-        final cleanTarget = targetUrl?.trim() ?? '';
-        final learnedRes = await builder.learnAndBuildScenario(
+        // QUY TẮC BẮT BUỘC: Tuyệt đối KHÔNG mở ứng dụng MXH trước để "học" khi Người dẫn đường chưa bật!
+        // Thay vào đó biên dịch kịch bản khởi đầu (bootstrap Smart .zip) ngoại tuyến -> bật & xác nhận Người dẫn đường chạy TRƯỚC
+        // -> sau đó mới mở ứng dụng MXH rồi để cơ chế tự học trực tiếp (live self-learning) học nút thật và nạp nóng!
+        onStatus?.call('Đang tạo kịch bản khởi đầu cho ${spec.displayName} để bật $displayAppName trước...');
+        final builder = scenarioBuilderOverride ??
+            SmartScenarioBuilderService(
+              clickerService: this,
+              rawAdbRunner: (exe, args, {bool binaryStdout = false}) => _runCommand(exe, args),
+            );
+        final bootstrap = await builder.buildBootstrapScenarioZip(
+          adbExe: adbExe,
           serial: serial,
-          platform: spec.id,
-          explicitPackage: (cleanTarget.isNotEmpty &&
-                  !cleanTarget.startsWith('http') &&
-                  !cleanTarget.toLowerCase().startsWith('www.'))
-              ? cleanTarget
-              : null,
+          spec: spec,
           customScenarioName: effectiveScenarioName.isNotEmpty
               ? effectiveScenarioName
               : SmartScenarioBuilderService.buildScenarioNameForActions(spec, effectiveNativeActions),
-          personaKey: personaKey,
-          personaName: personaName,
-          adbExeOverride: adbExe,
-          autoImportToDevice: true,
           enabledActions: effectiveNativeActions.isNotEmpty ? effectiveNativeActions : null,
           sampleComments: sampleComments,
-          onStatus: onStatus,
         );
-        if (learnedRes.success && learnedRes.knowledge != null) {
-          effectiveScenarioName = learnedRes.knowledge!.scenarioName;
-          alreadyPresentOnDevice = learnedRes.importedToDevice;
-          if (!alreadyPresentOnDevice && File(learnedRes.knowledge!.scenarioZipPath).existsSync()) {
-            effectiveBackupZip = learnedRes.knowledge!.scenarioZipPath;
-          }
-        } else if (!alreadyPresentOnDevice && effectiveBackupZip.isEmpty) {
-          final learnErr = learnedRes.message.trim().isNotEmpty
-              ? learnedRes.message.trim()
-              : 'AI chưa học được giao diện ${spec.displayName} trên thiết bị $serial.';
-          await logRunOutcome(
-            resolvedScenarioName: effectiveScenarioName.isNotEmpty ? effectiveScenarioName : spec.defaultScenarioName,
-            status: 'failed',
-            summary: learnErr,
-          );
-          return SmartAutoClickerRunResult(
-            completed: false,
-            failureReason: learnErr,
-          );
-        }
-        // Quá trình AI học UI vừa mở app mẫu và dùng uiautomator dump (làm Android tạm ngắt AccessibilityService),
-        // nên thu gọn về màn hình HOME rồi đợi Accessibility kết nối lại để Smart-AutoClicker luôn bật TRƯỚC ứng dụng mục tiêu!
-        if (!isCancelled()) {
-          await _runCommand(adbExe, ['-s', serial, 'shell', 'input', 'keyevent', '3']);
-          await waitForAccessibilityReady(
-            adbExe: adbExe,
-            serial: serial,
-            packageName: packageName,
-            timeout: const Duration(seconds: 15),
-          );
-        }
+        effectiveBackupZip = bootstrap.zipPath;
+        effectiveScenarioName = bootstrap.scenarioName;
+        usedBootstrapScenario = true;
       }
 
       if (effectiveBackupZip.isNotEmpty) {
@@ -2265,7 +2261,11 @@ class SmartAutoClickerService {
       String? lastMissedUiFingerprint;
       DateTime nextLiveCommentAt = startedAt.add(liveCommentInitialDelay);
       DateTime nextAdGuardAt = startedAt.add(adGuardInterval);
-      DateTime nextLiveSelfLearnCheckAt = startedAt.add(liveSelfLearnInterval);
+      // Nếu vừa khởi động bằng kịch bản bootstrap (chưa có template nút), kích hoạt tự học trực tiếp sớm hơn ngay sau khi app MXH mở lên
+      final effectiveFirstSelfLearnDelay = usedBootstrapScenario && liveSelfLearnInterval > const Duration(seconds: 6)
+          ? const Duration(seconds: 6)
+          : liveSelfLearnInterval;
+      DateTime nextLiveSelfLearnCheckAt = startedAt.add(effectiveFirstSelfLearnDelay);
       final minRemainingSecForComment = liveCommentInitialDelay.inSeconds >= 5 ? 12 : 0;
 
       // Nạp nóng (hot-reload) kịch bản vừa tự học bổ sung trực tiếp vào Người dẫn đường mà không đóng thiết bị hay khởi động lại app
@@ -2888,37 +2888,30 @@ class SmartAutoClickerService {
         }
       }
 
-      // 2. Nếu vẫn chưa có kịch bản phù hợp cho phần mềm mục tiêu (vd: TikTok, YouTube, Instagram...) -> TỰ HỌC GIAO DIỆN NGAY TRÊN AVD!
+      // 2. Nếu vẫn chưa có kịch bản phù hợp -> tạo kịch bản khởi đầu (bootstrap Smart .zip) NGOẠI TUYẾN
+      // TUYỆT ĐỐI KHÔNG mở ứng dụng MXH trước khi Người dẫn đường được xác nhận đang chạy!
       if (!hasTargetOnDevice() && autoLearnIfMissing) {
-        onStatus?.call('Chưa có kịch bản cho ${spec.displayName} — đang tự học giao diện và tạo kịch bản Smart...');
-        final builder = SmartScenarioBuilderService(clickerService: this);
-        final learnedRes = await builder.learnAndBuildScenario(
+        onStatus?.call('Đang chuẩn bị kịch bản khởi đầu cho ${spec.displayName} để bật $displayAppName trước...');
+        final builder = SmartScenarioBuilderService(
+          clickerService: this,
+          rawAdbRunner: (exe, args, {bool binaryStdout = false}) => _runCommand(exe, args),
+        );
+        final bootstrap = await builder.buildBootstrapScenarioZip(
+          adbExe: adbExe,
           serial: serial,
-          platform: spec.id,
-          explicitPackage: (targetAppOrUrl != null &&
-                  targetAppOrUrl.trim().isNotEmpty &&
-                  !targetAppOrUrl.trim().startsWith('http'))
-              ? targetAppOrUrl.trim()
-              : null,
+          spec: spec,
           customScenarioName: effectiveName.isNotEmpty ? effectiveName : spec.defaultScenarioName,
-          personaKey: personaKey,
-          personaName: personaName,
-          adbExeOverride: adbExe,
-          autoImportToDevice: true,
+        );
+        final imported = await pushAndImportBackup(
+          adbExe: adbExe,
+          serial: serial,
+          packageName: pkg,
+          localZipPath: bootstrap.zipPath,
           onStatus: onStatus,
         );
-        if (learnedRes.success && learnedRes.knowledge != null) {
-          effectiveName = learnedRes.knowledge!.scenarioName;
-          // Thu gọn app mẫu vừa học về HOME để Smart-AutoClicker luôn được bật lên TRƯỚC ứng dụng mục tiêu
-          await _runCommand(adbExe, ['-s', serial, 'shell', 'input', 'keyevent', '3']);
-          await waitForAccessibilityReady(
-            adbExe: adbExe,
-            serial: serial,
-            packageName: pkg,
-            timeout: const Duration(seconds: 12),
-          );
-          final refreshed = await listScenarios(adbExe: adbExe, serial: serial, packageName: pkg);
-          existingScenarios = refreshed?.scenarios ?? existingScenarios;
+        effectiveName = bootstrap.scenarioName;
+        if (imported != null && imported.ok && imported.scenarios.isNotEmpty) {
+          existingScenarios = imported.scenarios;
         }
       }
 

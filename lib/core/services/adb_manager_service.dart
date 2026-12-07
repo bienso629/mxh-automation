@@ -4,6 +4,7 @@ import 'package:http/http.dart' as http;
 import 'package:archive/archive.dart';
 import 'package:path_provider/path_provider.dart';
 import 'package:path/path.dart' as p;
+import 'ldplayer_adb_discovery.dart';
 
 /// Dịch vụ tự động cung cấp công cụ ADB (Android Debug Bridge)
 /// Hỗ trợ đa nền tảng: Linux, Windows, macOS
@@ -86,6 +87,20 @@ class AdbManagerService {
         } catch (_) {}
       }
       return embeddedPath;
+    }
+
+    // 2.5. Trên Windows có cài LDPlayer (không có Android Studio SDK) -> ưu tiên dùng luôn adb.exe của LDPlayer
+    // để dùng chung đúng ADB daemon của LDPlayer, tránh xung đột phiên bản ADB server tự kill kết nối.
+    if (Platform.isWindows) {
+      try {
+        final ldInstall = await LdPlayerService().findInstallation();
+        if (ldInstall != null) {
+          final ldAdb = File(p.join(ldInstall.installDir, 'adb.exe'));
+          if (ldAdb.existsSync()) {
+            return ldAdb.path;
+          }
+        }
+      } catch (_) {}
     }
 
     // 3. Nếu chưa có, tự động tải và cài đặt ngay

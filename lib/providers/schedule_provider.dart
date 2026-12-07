@@ -1476,6 +1476,7 @@ class ScheduleProvider extends ChangeNotifier {
           if (isDeviceMode) {
             _updateLiveResultNote(taskId, '[${persona.name}] Đang chuẩn bị và khởi chạy thiết bị Android...');
             await _socks5Service.ensureDeviceCapacity(maxConcurrent: maxDeviceSlots, exemptIps: [key]);
+            final requireClickerBeforeSocialApp = persona.autoRunSmartClicker;
             final launched = await _socks5Service.launchPersonaDevice(
               ip: persona.ip,
               entryKey: key,
@@ -1483,7 +1484,8 @@ class ScheduleProvider extends ChangeNotifier {
               deviceType: persona.deviceType,
               avdName: persona.avdName,
               remoteDeviceAddress: persona.useExternalDevice ? persona.externalDeviceAddress : null,
-              startUrl: refreshed.targetUrl,
+              // Nếu bật Người dẫn đường: tuyệt đối KHÔNG mở link MXH trước khi Người dẫn đường được xác nhận đang chạy!
+              startUrl: requireClickerBeforeSocialApp ? null : refreshed.targetUrl,
               skipAutoClickerAutoStart: true,
             );
             if (!launched) {
@@ -1497,18 +1499,47 @@ class ScheduleProvider extends ChangeNotifier {
               throw Exception('Thiết bị Android cho ${persona.name} không phản hồi ADB sau khi khởi chạy.');
             }
             resolvedAdbPath = await _adbManagerService.resolveAdbPath();
-            // Đợi 2 giây sau boot rồi mở lại deep link mục tiêu để đảm bảo app mở đúng video/bài viết
             await Future.delayed(const Duration(seconds: 2));
             if (isCancelled()) return;
-            _updateLiveResultNote(taskId, '[${persona.name}] Đang mở liên kết mục tiêu trên $resolvedAdbSerial...');
-            try {
-              await _openTargetUrlOnBootedDevice(
-                adbExe: resolvedAdbPath,
-                serial: resolvedAdbSerial,
-                targetUrl: refreshed.targetUrl,
+
+            if (requireClickerBeforeSocialApp) {
+              _updateLiveResultNote(
+                taskId,
+                '[${persona.name}] Đang khởi chạy và xác minh ${SmartAutoClickerService.displayAppName} trước khi mở ứng dụng MXH...',
               );
-              await Future.delayed(const Duration(seconds: 4));
-            } catch (_) {}
+              final preStart = await _smartAutoClickerService.provisionAndAutoStartOnDevice(
+                serial: resolvedAdbSerial,
+                adbExeOverride: resolvedAdbPath,
+                autoStartScenario: true,
+                scenarioName: persona.clickerScenarioName,
+                backupZipPath: persona.clickerBackupPath,
+                targetAppOrUrl: refreshed.targetUrl.trim().isNotEmpty
+                    ? refreshed.targetUrl
+                    : persona.clickerTargetAppOrUrl,
+                hideMenu: persona.clickerHideMenu,
+                personaKey: persona.effectiveEntryKey,
+                personaName: persona.name,
+                onStatus: (msg) => _updateLiveResultNote(taskId, '[${persona.name}] $msg'),
+              );
+              if (!preStart.started) {
+                throw Exception(
+                  preStart.error?.trim().isNotEmpty == true
+                      ? '${SmartAutoClickerService.displayAppName} chưa khởi động thành công (${preStart.error!.trim()}) — đã chặn mở ứng dụng MXH.'
+                      : '${SmartAutoClickerService.displayAppName} chưa xác nhận đang chạy — đã chặn mở ứng dụng MXH.',
+                );
+              }
+              await Future.delayed(const Duration(seconds: 2));
+            } else {
+              _updateLiveResultNote(taskId, '[${persona.name}] Đang mở liên kết mục tiêu trên $resolvedAdbSerial...');
+              try {
+                await _openTargetUrlOnBootedDevice(
+                  adbExe: resolvedAdbPath,
+                  serial: resolvedAdbSerial,
+                  targetUrl: refreshed.targetUrl,
+                );
+                await Future.delayed(const Duration(seconds: 4));
+              } catch (_) {}
+            }
             if (isCancelled()) return;
           } else {
             _updateLiveResultNote(taskId, '[${persona.name}] Đang chuẩn bị trình duyệt cho nhân vật...');

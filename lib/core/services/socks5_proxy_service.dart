@@ -3587,6 +3587,100 @@ for root, _, files in os.walk(target_dir):
       return null;
     }
 
+    Future<void> watchLdPlayerColdBootAndConfigure({
+      required int targetLdIdx,
+      required String expectedSerial,
+    }) async {
+      session.ldPlayerIndex = targetLdIdx;
+      session.adbDeviceSerial = expectedSerial;
+      session.isDeviceBooting = true;
+      session.deviceLaunchedAt = DateTime.now();
+
+      _writeDeviceSessionMetadata(
+        ip: ip,
+        trackKey: trackKey,
+        avdId: avdId,
+        serial: expectedSerial,
+        ldIndex: targetLdIdx,
+      );
+
+      notifyListeners();
+
+      // Chờ Android bên trong LDPlayer boot xong ở nền rồi bật Người dẫn đường TRƯỚC khi mở ứng dụng MXH
+      unawaited(() async {
+        String? bootedSerial;
+        for (int attempt = 0; attempt < 40; attempt++) {
+          await Future.delayed(const Duration(milliseconds: 1800));
+          if (_closingDeviceIps.contains(trackKey) ||
+              _activeSessions[trackKey] != session ||
+              session.ldPlayerIndex != targetLdIdx) {
+            return;
+          }
+          if (attempt % 3 == 1) {
+            try {
+              await Process.run(
+                adbBin,
+                ['connect', LdPlayerAdbParser.ldPlayerTcpSerial(targetLdIdx)],
+                stdoutEncoding: null,
+                stderrEncoding: null,
+              ).timeout(const Duration(milliseconds: 1200));
+            } catch (_) {}
+          }
+          final candidate = await findOnlineLdPlayerSerial(targetLdIdx);
+          if (candidate != null) {
+            session.adbDeviceSerial = candidate;
+            try {
+              final bootRes = await Process.run(
+                adbBin,
+                ['-s', candidate, 'shell', 'getprop', 'sys.boot_completed'],
+                stdoutEncoding: null,
+                stderrEncoding: null,
+              ).timeout(const Duration(seconds: 2));
+              final out = bootRes.stdout is List<int>
+                  ? utf8.decode(bootRes.stdout as List<int>, allowMalformed: true)
+                  : bootRes.stdout.toString();
+              if (out.trim() == '1') {
+                bootedSerial = candidate;
+                break;
+              }
+            } catch (_) {}
+          }
+        }
+
+        if (_closingDeviceIps.contains(trackKey) ||
+            _activeSessions[trackKey] != session) {
+          return;
+        }
+
+        if (bootedSerial != null) {
+          session.adbDeviceSerial = bootedSerial;
+          session.isDeviceBooting = false;
+          _writeDeviceSessionMetadata(
+            ip: ip,
+            trackKey: trackKey,
+            avdId: avdId,
+            serial: bootedSerial,
+            ldIndex: targetLdIdx,
+          );
+          notifyListeners();
+          await _configureExternalDevicePostBoot(
+            adbBin: adbBin,
+            session: session,
+            trackKey: trackKey,
+            serial: bootedSerial,
+            startUrl: startUrl,
+            phoneNumber: phoneNumber,
+            autoSyncPhone: autoSyncPhone,
+            personaProfile: personaProfile,
+            skipAutoClickerAutoStart: skipAutoClickerAutoStart,
+          );
+        } else {
+          session.isDeviceBooting = false;
+          notifyListeners();
+        }
+      }());
+    }
+
     if (LdPlayerAdbParser.isLdPlayerId(avdId)) {
       ldIndex = LdPlayerAdbParser.parseLdPlayerIndex(avdId);
       if (ldIndex == null) {
@@ -3610,7 +3704,7 @@ for root, _, files in os.walk(target_dir):
         resolvedSerial = await findOnlineLdPlayerSerial(targetLdIdx);
       }
 
-      // 2. Nếu chưa chạy, gọi ldconsole.exe launch --index <targetLdIdx> để bật LDPlayer và cập nhật UI NGAY LẬP TỨC
+      // 2. Nếu chưa chạy, gọi ldconsole.exe launch --index <targetLdIdx> để bật LDPlayer và chờ boot -> bật Người dẫn đường trước
       if (resolvedSerial == null) {
         final launched = await LdPlayerService().launchVm(targetLdIdx);
         if (!launched) {
@@ -3621,95 +3715,10 @@ for root, _, files in os.walk(target_dir):
         }
 
         final expectedSerial = LdPlayerAdbParser.ldPlayerEmulatorSerial(targetLdIdx);
-        session.ldPlayerIndex = targetLdIdx;
-        session.adbDeviceSerial = expectedSerial;
-        session.isDeviceBooting = true;
-        session.deviceLaunchedAt = DateTime.now();
-
-        _writeDeviceSessionMetadata(
-          ip: ip,
-          trackKey: trackKey,
-          avdId: avdId,
-          serial: expectedSerial,
-          ldIndex: targetLdIdx,
+        await watchLdPlayerColdBootAndConfigure(
+          targetLdIdx: targetLdIdx,
+          expectedSerial: expectedSerial,
         );
-
-        notifyListeners();
-
-        // Chờ Android bên trong LDPlayer boot xong ở nền (không khóa nút giao diện) rồi tiêm cấu hình Proxy / URL
-        unawaited(() async {
-          String? bootedSerial;
-          for (int attempt = 0; attempt < 40; attempt++) {
-            await Future.delayed(const Duration(milliseconds: 1800));
-            if (_closingDeviceIps.contains(trackKey) ||
-                _activeSessions[trackKey] != session ||
-                session.ldPlayerIndex != targetLdIdx) {
-              return;
-            }
-            if (attempt % 3 == 1) {
-              try {
-                await Process.run(
-                  adbBin,
-                  ['connect', LdPlayerAdbParser.ldPlayerTcpSerial(targetLdIdx)],
-                  stdoutEncoding: null,
-                  stderrEncoding: null,
-                ).timeout(const Duration(milliseconds: 1200));
-              } catch (_) {}
-            }
-            final candidate = await findOnlineLdPlayerSerial(targetLdIdx);
-            if (candidate != null) {
-              session.adbDeviceSerial = candidate;
-              try {
-                final bootRes = await Process.run(
-                  adbBin,
-                  ['-s', candidate, 'shell', 'getprop', 'sys.boot_completed'],
-                  stdoutEncoding: null,
-                  stderrEncoding: null,
-                ).timeout(const Duration(seconds: 2));
-                final out = bootRes.stdout is List<int>
-                    ? utf8.decode(bootRes.stdout as List<int>, allowMalformed: true)
-                    : bootRes.stdout.toString();
-                if (out.trim() == '1') {
-                  bootedSerial = candidate;
-                  break;
-                }
-              } catch (_) {}
-            }
-          }
-
-          if (_closingDeviceIps.contains(trackKey) ||
-              _activeSessions[trackKey] != session) {
-            return;
-          }
-
-          if (bootedSerial != null) {
-            session.adbDeviceSerial = bootedSerial;
-            session.isDeviceBooting = false;
-            _writeDeviceSessionMetadata(
-              ip: ip,
-              trackKey: trackKey,
-              avdId: avdId,
-              serial: bootedSerial,
-              ldIndex: targetLdIdx,
-            );
-            notifyListeners();
-            await _configureExternalDevicePostBoot(
-              adbBin: adbBin,
-              session: session,
-              trackKey: trackKey,
-              serial: bootedSerial,
-              startUrl: startUrl,
-              phoneNumber: phoneNumber,
-              autoSyncPhone: autoSyncPhone,
-              personaProfile: personaProfile,
-              skipAutoClickerAutoStart: skipAutoClickerAutoStart,
-            );
-          } else {
-            session.isDeviceBooting = false;
-            notifyListeners();
-          }
-        }());
-
         return true;
       }
     } else if (LdPlayerAdbParser.isAdbConnectedId(avdId)) {
@@ -3753,21 +3762,13 @@ for root, _, files in os.walk(target_dir):
       } catch (_) {}
 
       if (!isOnline || resolvedSerial == null) {
-        // Nếu serial khớp quy ước cổng LDPlayer, thử tự khởi chạy LDPlayer tương ứng nếu có cài đặt
+        // Nếu serial khớp quy ước cổng LDPlayer, tự khởi chạy LDPlayer và chờ boot xong -> bật Người dẫn đường TRƯỚC app MXH
         final inferredLdIdx = LdPlayerAdbParser.inferLdPlayerIndexFromSerial(rawSerial);
         if (inferredLdIdx != null && await LdPlayerService().launchVm(inferredLdIdx)) {
-          session.ldPlayerIndex = inferredLdIdx;
-          session.adbDeviceSerial = rawSerial;
-          session.isDeviceBooting = true;
-          session.deviceLaunchedAt = DateTime.now();
-          _writeDeviceSessionMetadata(
-            ip: ip,
-            trackKey: trackKey,
-            avdId: avdId,
-            serial: rawSerial,
-            ldIndex: inferredLdIdx,
+          await watchLdPlayerColdBootAndConfigure(
+            targetLdIdx: inferredLdIdx,
+            expectedSerial: rawSerial,
           );
-          notifyListeners();
           return true;
         }
         throw Exception(
@@ -3847,11 +3848,34 @@ for root, _, files in os.walk(target_dir):
 
     _manuallyDetachedDeviceKeys.remove(trackKey);
 
-    // Nếu thiết bị của nhân vật này đang chạy sẵn rồi thì không khởi chạy trùng lặp
+    // Nếu thiết bị của nhân vật này đang chạy sẵn rồi thì không khởi chạy trùng lặp,
+    // NHƯNG vẫn bắt buộc xác nhận Người dẫn đường chạy TRƯỚC rồi mới mở ứng dụng / URL mục tiêu nối tiếp!
     if (isDeviceRunningForIp(cleanIp, entryKey: trackKey)) {
-      if (startUrl != null && startUrl.trim().isNotEmpty) {
-        final activeSerial = _activeSessions[trackKey]?.adbDeviceSerial;
-        if (activeSerial != null && activeSerial.isNotEmpty) {
+      if (PersonaService().allPersonas.isEmpty) {
+        try {
+          await PersonaService().loadSavedPersonas();
+        } catch (_) {}
+      }
+      final existingProfile = PersonaService().getPersona(trackKey);
+      final shouldEnsureClicker =
+          !skipAutoClickerAutoStart && (existingProfile?.autoRunSmartClicker ?? true);
+      final activeSerial = _activeSessions[trackKey]?.adbDeviceSerial;
+      if (activeSerial != null && activeSerial.isNotEmpty) {
+        if (shouldEnsureClicker) {
+          unawaited(() async {
+            try {
+              final adbBin = await _findAdbExecutable();
+              await _autoStartSmartClickerForDevice(
+                adbBin: adbBin,
+                serial: activeSerial,
+                trackKey: trackKey,
+                personaProfile: existingProfile,
+                startUrlOverride: startUrl,
+                skipAutoStartScenario: false,
+              );
+            } catch (_) {}
+          }());
+        } else if (startUrl != null && startUrl.trim().isNotEmpty) {
           unawaited(() async {
             try {
               final adbBin = await _findAdbExecutable();

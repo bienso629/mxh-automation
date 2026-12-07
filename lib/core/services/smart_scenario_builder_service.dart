@@ -2742,6 +2742,49 @@ Yêu cầu:
     return Uint8List.fromList(zipped);
   }
 
+  /// Biên dịch nhanh kịch bản khởi đầu (bootstrap Smart `.zip` v25) ngoại tuyến mà KHÔNG mở ứng dụng MXH trước.
+  /// Giúp Người dẫn đường luôn được khởi chạy và xác minh đang chạy TRƯỚC rồi mới mở ứng dụng MXH nối tiếp,
+  /// sau đó cơ chế tự học trực tiếp (live self-learning) sẽ học các nút Like/Follow/Close thật ngay trong phiên chạy.
+  Future<({String zipPath, String scenarioName})> buildBootstrapScenarioZip({
+    required String adbExe,
+    required String serial,
+    required SocialPlatformSpec spec,
+    String? customScenarioName,
+    Iterable<String>? enabledActions,
+    List<String>? sampleComments,
+  }) async {
+    final size = await queryDeviceScreenSize(adbExe: adbExe, serial: serial);
+    final actionSet = (enabledActions != null && enabledActions.isNotEmpty)
+        ? enabledActions.map((e) => e.trim().toLowerCase()).where((e) => e.isNotEmpty).toSet()
+        : const <String>{'like', 'scroll', 'dismiss_popup'};
+    final scenarioName = (customScenarioName != null && customScenarioName.trim().isNotEmpty)
+        ? customScenarioName.trim()
+        : buildScenarioNameForActions(spec, actionSet);
+    final commentList = (sampleComments != null && sampleComments.isNotEmpty)
+        ? sampleComments
+        : (actionSet.contains('comment') ? defaultSampleCommentsForPlatform(spec.id) : const <String>[]);
+
+    final zipBytes = compileSmartScenarioZip(
+      scenarioName: scenarioName,
+      spec: spec,
+      screenWidth: size.width,
+      screenHeight: size.height,
+      elements: const [],
+      templatePngByFileName: const {},
+      enabledActions: actionSet,
+      sampleComments: commentList,
+    );
+
+    final libDir = resolveLibraryDirectory();
+    final slug = scenarioName
+        .toLowerCase()
+        .replaceAll(RegExp(r'[^a-z0-9]+'), '_')
+        .replaceAll(RegExp(r'^_+|_+$'), '');
+    final outFile = File(p.join(libDir.path, '${slug.isNotEmpty ? slug : spec.id}_bootstrap_${size.width}x${size.height}.zip'));
+    await outFile.writeAsBytes(zipBytes, flush: true);
+    return (zipPath: outFile.path, scenarioName: scenarioName);
+  }
+
   /// Lấy kích thước màn hình thật của thiết bị ADB (`1080x1920`).
   Future<({int width, int height})> queryDeviceScreenSize({
     required String adbExe,

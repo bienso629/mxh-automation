@@ -1365,5 +1365,189 @@ void main() {
       expect(recordedCmds.any((c) => c.contains('input tap 894 243')), isTrue);
       expect(recordedCmds.any((c) => c.contains('uiautomator')), isFalse);
     });
+
+    test('LDPlayer trắng (0 kịch bản, mục tiêu TikTok): Người dẫn đường PHẢI bật & xác nhận chạy TRƯỚC khi mở TikTok', () async {
+      final recordedEvents = <String>[];
+      String lastReqId = '';
+      String lastAction = '';
+      bool importedBootstrap = false;
+      bool clickerDetecting = false;
+
+      Future<ProcessResult> fakeLdPlayerAdb(String exe, List<String> args) async {
+        final joined = args.join(' ');
+        if (joined.contains('pm list packages')) {
+          return ProcessResult(0, 0, 'package:com.buzbuz.smartautoclicker.debug\n', '');
+        }
+        if (joined.contains('dumpsys package com.buzbuz.smartautoclicker.debug')) {
+          return ProcessResult(
+            0,
+            0,
+            'versionCode=1050000\ncom.buzbuz.smartautoclicker.remote.RemoteControlReceiver\nDUMP_UI_TREE\n',
+            '',
+          );
+        }
+        if (joined.contains('wm size')) {
+          return ProcessResult(0, 0, 'Physical size: 900x1600\n', '');
+        }
+        if (joined.contains('settings get secure enabled_accessibility_services')) {
+          return ProcessResult(0, 0, 'com.buzbuz.smartautoclicker.debug/com.buzbuz.smartautoclicker.SmartAutoClickerService\n', '');
+        }
+        if (joined.contains('push ')) {
+          recordedEvents.add('PUSH_BOOTSTRAP_ZIP');
+          return ProcessResult(0, 0, '1 file pushed.\n', '');
+        }
+        if (joined.contains('am broadcast')) {
+          final reqIdx = args.indexOf('request_id');
+          if (reqIdx != -1 && reqIdx + 1 < args.length) lastReqId = args[reqIdx + 1];
+          if (joined.contains('IMPORT_BACKUP')) {
+            lastAction = 'IMPORT_BACKUP';
+            importedBootstrap = true;
+            recordedEvents.add('IMPORT_BOOTSTRAP');
+          } else if (joined.contains('LIST_SCENARIOS')) {
+            lastAction = 'LIST_SCENARIOS';
+          } else if (joined.contains('GET_STATUS')) {
+            lastAction = 'GET_STATUS';
+          }
+          return ProcessResult(0, 0, 'Broadcast completed: result=0\n', '');
+        }
+        if (joined.contains('am start -n com.buzbuz.smartautoclicker.debug/com.buzbuz.smartautoclicker.remote.RemoteControlLauncherActivity')) {
+          final reqIdx = args.indexOf('request_id');
+          if (reqIdx != -1 && reqIdx + 1 < args.length) lastReqId = args[reqIdx + 1];
+          lastAction = 'START_SCENARIO';
+          clickerDetecting = true;
+          recordedEvents.add('START_CLICKER');
+          return ProcessResult(0, 0, 'Starting: Intent\n', '');
+        }
+        if (joined.contains('monkey -p com.zhiliaoapp.musically') || joined.contains('tiktok.com')) {
+          recordedEvents.add('OPEN_TIKTOK');
+          return ProcessResult(0, 0, 'Events injected: 1\n', '');
+        }
+        if (joined.contains('cat /sdcard/Android/data/com.buzbuz.smartautoclicker.debug/files/remote_status.json')) {
+          return ProcessResult(
+            0,
+            0,
+            jsonEncode({
+              'requestId': lastReqId,
+              'action': lastAction,
+              'ok': true,
+              'accessibilityReady': true,
+              'overlayPermissionGranted': true,
+              'scenarioLoaded': clickerDetecting,
+              'isDetecting': clickerDetecting,
+              'detectionState': clickerDetecting ? 'DETECTING' : 'INACTIVE',
+              'activeScenarioName': clickerDetecting ? 'TikTok Smart Auto' : null,
+              'activeScenarioType': clickerDetecting ? 'smart' : null,
+              'scenarios': importedBootstrap
+                  ? [
+                      {'id': 11, 'name': 'TikTok Smart Auto', 'type': 'smart', 'eventCount': 1},
+                    ]
+                  : [],
+            }),
+            '',
+          );
+        }
+        return ProcessResult(0, 0, '', '');
+      }
+
+      final service = SmartAutoClickerService(commandRunner: fakeLdPlayerAdb);
+      final res = await service.provisionAndAutoStartOnDevice(
+        serial: 'emulator-5554',
+        adbExeOverride: 'adb',
+        autoStartScenario: true,
+        targetAppOrUrl: 'https://www.tiktok.com',
+        verifyTimeout: const Duration(seconds: 2),
+        verifyPollDelay: const Duration(milliseconds: 20),
+        verifyStabilizeDelay: const Duration(milliseconds: 10),
+      );
+
+      expect(res.started, isTrue, reason: res.error);
+      final idxStartClicker = recordedEvents.indexOf('START_CLICKER');
+      final idxOpenTikTok = recordedEvents.indexOf('OPEN_TIKTOK');
+      expect(idxStartClicker, greaterThanOrEqualTo(0));
+      expect(idxOpenTikTok, greaterThan(idxStartClicker),
+          reason: 'Người dẫn đường PHẢI bật & xác nhận chạy TRƯỚC khi mở TikTok: $recordedEvents');
+    });
+
+    test('LDPlayer 9 (Android 9 API 28): tự nhận diện MediaProjectionPermissionActivity qua dumpsys window windows và tích Don\'t show again + Start now', () async {
+      final tappedPoints = <String>[];
+      String lastReqId = '';
+      bool projectionApproved = false;
+
+      Future<ProcessResult> fakeApi28Adb(String exe, List<String> args) async {
+        final joined = args.join(' ');
+        if (joined.contains('am start -n com.buzbuz.smartautoclicker.debug/com.buzbuz.smartautoclicker.remote.RemoteControlLauncherActivity')) {
+          final reqIdx = args.indexOf('request_id');
+          if (reqIdx != -1 && reqIdx + 1 < args.length) lastReqId = args[reqIdx + 1];
+          return ProcessResult(0, 0, 'Starting: Intent\n', '');
+        }
+        if (joined.contains('dumpsys window displays')) {
+          // Android 9 (LDPlayer 9): dumpsys window displays KHÔNG có mCurrentFocus!
+          return ProcessResult(0, 0, 'WINDOW MANAGER DISPLAY CONTENTS\nDisplay: mDisplayId=0 init=900x1600\n', '');
+        }
+        if (joined.contains('dumpsys window windows')) {
+          return ProcessResult(
+            0,
+            0,
+            'Window #4 Window{123 u0 com.android.systemui/com.android.systemui.media.MediaProjectionPermissionActivity}\nmCurrentFocus=Window{123 u0 com.android.systemui/com.android.systemui.media.MediaProjectionPermissionActivity}\n',
+            '',
+          );
+        }
+        if (joined.contains('uiautomator dump /sdcard/mxh_mp_ui.xml')) {
+          const dialogXml = '''
+<hierarchy rotation="0">
+  <node text="Người dẫn đường will start capturing everything on your screen." resource-id="android:id/message" bounds="[80,600][820,760]" />
+  <node text="Don't show again" resource-id="com.android.systemui:id/remember" checked="false" bounds="[80,780][420,860]" />
+  <node text="Start now" resource-id="android:id/button1" bounds="[560,880][820,960]" />
+</hierarchy>
+''';
+          return ProcessResult(0, 0, dialogXml, '');
+        }
+        if (joined.contains('input tap ')) {
+          final x = args[args.length - 2];
+          final y = args[args.length - 1];
+          tappedPoints.add('$x,$y');
+          if (x == '690' && y == '920') {
+            projectionApproved = true;
+          }
+          return ProcessResult(0, 0, '', '');
+        }
+        if (joined.contains('cat /sdcard/Android/data/com.buzbuz.smartautoclicker.debug/files/remote_status.json')) {
+          if (!projectionApproved) {
+            return ProcessResult(0, 0, '', '');
+          }
+          return ProcessResult(
+            0,
+            0,
+            jsonEncode({
+              'requestId': lastReqId,
+              'action': 'START_SCENARIO',
+              'ok': true,
+              'accessibilityReady': true,
+              'overlayPermissionGranted': true,
+              'scenarioLoaded': true,
+              'isDetecting': true,
+              'detectionState': 'DETECTING',
+            }),
+            '',
+          );
+        }
+        return ProcessResult(0, 0, '', '');
+      }
+
+      final service = SmartAutoClickerService(commandRunner: fakeApi28Adb);
+      final status = await service.startScenario(
+        adbExe: 'adb',
+        serial: 'emulator-5554',
+        packageName: SmartAutoClickerService.debugPackageName,
+        scenarioName: 'Facebook Smart Like',
+        scenarioType: 'smart',
+      );
+
+      expect(status, isNotNull);
+      expect(status!.ok, isTrue);
+      expect(status.isDetecting, isTrue);
+      // Tích checkbox "Don't show again" (250,820) rồi bấm "Start now" (690,920)
+      expect(tappedPoints, ['250,820', '690,920']);
+    });
   });
 }
