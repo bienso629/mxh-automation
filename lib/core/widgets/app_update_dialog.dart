@@ -67,6 +67,7 @@ class _AppUpdateDialogState extends State<_AppUpdateDialog> {
       final installRes = await _updateService.installDownloadedUpdate(
         downloadedFile,
         packageKind: widget.checkResult.packageKind,
+        expectedVersion: widget.checkResult.latestVersion,
       );
 
       if (!mounted) return;
@@ -77,7 +78,7 @@ class _AppUpdateDialogState extends State<_AppUpdateDialog> {
         });
         AppToast.success(context, installRes.message);
         if (installRes.shouldExitApp) {
-          await Future.delayed(const Duration(milliseconds: 500));
+          await Future.delayed(const Duration(milliseconds: 650));
           exit(0);
         }
       } else {

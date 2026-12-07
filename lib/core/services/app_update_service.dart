@@ -139,9 +139,9 @@ class AppUpdateService extends ChangeNotifier {
 
   /// Phiên bản ứng dụng hiện tại (tự động đồng bộ từ `pubspec.yaml` qua `--dart-define` khi build release).
   static const String currentVersion =
-      String.fromEnvironment('APP_VERSION', defaultValue: '1.3.1');
+      String.fromEnvironment('APP_VERSION', defaultValue: '1.3.2');
   static const int currentBuildNumber =
-      int.fromEnvironment('APP_BUILD_NUMBER', defaultValue: 4);
+      int.fromEnvironment('APP_BUILD_NUMBER', defaultValue: 5);
 
   /// Thư mục Google Drive công khai mặc định chứa các bản phát hành của phần mềm.
   static const String defaultDriveFolderId = '1-q0TufuSBqKLPPz8vj8kfHrXSjB8_Sng';
@@ -1192,10 +1192,518 @@ class AppUpdateService extends ChangeNotifier {
     }
   }
 
+  static String _shQuote(String s) => "'${s.replaceAll("'", "'\\''")}'";
+
+  static String _psQuote(String s) => "'${s.replaceAll("'", "''")}'";
+
+  /// Ghi tệp PowerShell với UTF-8 BOM (0xEF 0xBB 0xBF) để PowerShell 5.1 trên Windows đọc đúng đường dẫn tiếng Việt ("Diễn viên MXH").
+  @visibleForTesting
+  static Future<void> writeUtf8BomFile(File file, String content) async {
+    final normalized = content.replaceAll('\r\n', '\n').replaceAll('\n', '\r\n');
+    final bytes = <int>[0xEF, 0xBB, 0xBF, ...utf8.encode(normalized)];
+    await file.writeAsBytes(bytes, flush: true);
+  }
+
+  /// Tạo script PowerShell nâng cấp Windows (hỗ trợ cả Inno Setup `.exe` với UAC & `.zip` Portable, chống khóa file, tự mở lại app).
+  @visibleForTesting
+  static String buildWindowsSetupUpdateScript({
+    required int targetPid,
+    required String installerPath,
+    required String exePath,
+    required String installDir,
+    required String logFilePath,
+  }) {
+    final exeName = p.basename(exePath).isNotEmpty ? p.basename(exePath) : 'agent_mxh_auto.exe';
+    return '''
+\$ErrorActionPreference = 'SilentlyContinue'
+\$targetPid = $targetPid
+\$installer = ${_psQuote(installerPath)}
+\$exePath = ${_psQuote(exePath)}
+\$installDir = ${_psQuote(installDir)}
+\$exeName = ${_psQuote(exeName)}
+\$logFile = ${_psQuote(logFilePath)}
+
+function Write-UpdateLog([string]\$msg) {
+  try {
+    \$ts = (Get-Date).ToString('yyyy-MM-dd HH:mm:ss')
+    Add-Content -LiteralPath \$logFile -Value "[\$ts] \$msg" -Encoding UTF8
+  } catch {}
+}
+
+Write-UpdateLog "=== Start Windows Setup Update ==="
+Write-UpdateLog "PID=\$targetPid installer=\$installer exePath=\$exePath installDir=\$installDir"
+
+# 1. Đợi tiến trình chính thoát hoàn toàn
+for (\$i = 0; \$i -lt 50; \$i++) {
+  if (-not (Get-Process -Id \$targetPid -ErrorAction SilentlyContinue)) { break }
+  if (\$i -eq 25) {
+    Write-UpdateLog "Main PID still alive after 10s -> stopping"
+    Stop-Process -Id \$targetPid -Force -ErrorAction SilentlyContinue
+  }
+  Start-Sleep -Milliseconds 400
+}
+
+# 2. Dọn mọi tiến trình con còn giữ khóa DLL trong thư mục cài đặt
+for (\$pass = 0; \$pass -lt 8; \$pass++) {
+  \$locked = @()
+  try {
+    \$locked = @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object {
+      \$_.ProcessId -ne \$PID -and \$_.ExecutablePath -and \$_.ExecutablePath.StartsWith(\$installDir, [System.StringComparison]::OrdinalIgnoreCase)
+    })
+  } catch {}
+  if (\$locked.Count -eq 0) { break }
+  Write-UpdateLog "Pass \$pass: terminating \$(\$locked.Count) lingering process(es) in \$installDir"
+  foreach (\$lp in \$locked) {
+    try { Stop-Process -Id \$lp.ProcessId -Force -ErrorAction SilentlyContinue } catch {}
+  }
+  Start-Sleep -Milliseconds 500
+}
+Start-Sleep -Milliseconds 700
+
+# 3. Kiểm tra quyền ghi thư mục cài đặt để quyết định chạy thường hay nâng quyền UAC (-Verb RunAs)
+\$isPerMachine = \$false
+if (\$env:ProgramFiles -and \$installDir.StartsWith(\$env:ProgramFiles, [System.StringComparison]::OrdinalIgnoreCase)) { \$isPerMachine = \$true }
+if (\${env:ProgramFiles(x86)} -and \$installDir.StartsWith(\${env:ProgramFiles(x86)}, [System.StringComparison]::OrdinalIgnoreCase)) { \$isPerMachine = \$true }
+\$canWriteDir = \$false
+if (-not \$isPerMachine) {
+  try {
+    \$probe = Join-Path \$installDir ('.mxh_probe_' + [Guid]::NewGuid().ToString('N'))
+    [System.IO.File]::WriteAllText(\$probe, 'ok')
+    Remove-Item -LiteralPath \$probe -Force -ErrorAction SilentlyContinue
+    \$canWriteDir = \$true
+  } catch { \$canWriteDir = \$false }
+}
+Write-UpdateLog "isPerMachine=\$isPerMachine canWriteDir=\$canWriteDir"
+
+function Invoke-InnoSilent([bool]\$elevated) {
+  \$argList = @('/SILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/SP-', '/CLOSEAPPLICATIONS', "/DIR=`"\$installDir`"")
+  Write-UpdateLog "Running Inno Setup (elevated=\$elevated): \$installer \$(\$argList -join ' ')"
+  try {
+    if (\$elevated) {
+      \$p = Start-Process -FilePath \$installer -ArgumentList \$argList -Verb RunAs -PassThru
+    } else {
+      \$p = Start-Process -FilePath \$installer -ArgumentList \$argList -PassThru
+    }
+    if (\$null -eq \$p) { return -1 }
+    \$null = \$p.Handle
+    \$p.WaitForExit()
+    Write-UpdateLog "Inno Setup exitCode (elevated=\$elevated): \$(\$p.ExitCode)"
+    return [int]\$p.ExitCode
+  } catch {
+    Write-UpdateLog "Start-Process exception (elevated=\$elevated): \$(\$_.Exception.Message)"
+    return -1
+  }
+}
+
+\$exitCode = -1
+if (\$canWriteDir) {
+  \$exitCode = Invoke-InnoSilent -elevated \$false
+  if (\$exitCode -ne 0) {
+    Write-UpdateLog "Non-elevated install failed (\$exitCode) -> retrying with UAC elevation"
+    \$exitCode = Invoke-InnoSilent -elevated \$true
+  }
+} else {
+  \$exitCode = Invoke-InnoSilent -elevated \$true
+}
+
+if (\$exitCode -ne 0) {
+  Write-UpdateLog "Silent install failed (exit=\$exitCode) -> launching interactive installer as fallback"
+  try { Start-Process -FilePath \$installer } catch {}
+  exit \$exitCode
+}
+
+# 4. Đợi ngắn kiểm tra Inno Setup [Run] đã mở lại app chưa; nếu chưa thì tự khởi động lại bản mới
+Start-Sleep -Seconds 2
+\$alreadyRunning = \$false
+try {
+  \$running = @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object {
+    \$_.Name -ieq \$exeName
+  })
+  if (\$running.Count -gt 0) { \$alreadyRunning = \$true }
+} catch {}
+
+if (-not \$alreadyRunning) {
+  \$candidates = @(
+    \$exePath,
+    (Join-Path \$installDir \$exeName),
+    (Join-Path \$env:ProgramFiles "Diễn viên MXH\\\$exeName"),
+    (Join-Path \$env:LOCALAPPDATA "Programs\\Diễn viên MXH\\\$exeName")
+  ) | Where-Object { \$_ -and (Test-Path -LiteralPath \$_) }
+  \$launchExe = \$candidates | Select-Object -First 1
+  if (\$launchExe) {
+    Write-UpdateLog "Relaunching updated app: \$launchExe"
+    Start-Process -FilePath \$launchExe -WorkingDirectory (Split-Path -Parent \$launchExe)
+  } else {
+    Write-UpdateLog "WARNING: Updated executable not found for relaunch!"
+  }
+} else {
+  Write-UpdateLog "App already relaunched by Inno Setup."
+}
+''';
+  }
+
+  /// Tạo script PowerShell nâng cấp Windows Portable ZIP (UTF-8 BOM, chống khóa file, tự mở lại app).
+  @visibleForTesting
+  static String buildWindowsPortableUpdateScript({
+    required int targetPid,
+    required String sourceRootPath,
+    required String stagingDirPath,
+    required String currentAppDir,
+    required String exePath,
+    required String logFilePath,
+  }) {
+    return '''
+\$ErrorActionPreference = 'SilentlyContinue'
+\$targetPid = $targetPid
+\$sourceRoot = ${_psQuote(sourceRootPath)}
+\$stagingDir = ${_psQuote(stagingDirPath)}
+\$currentAppDir = ${_psQuote(currentAppDir)}
+\$exePath = ${_psQuote(exePath)}
+\$logFile = ${_psQuote(logFilePath)}
+
+function Write-UpdateLog([string]\$msg) {
+  try {
+    \$ts = (Get-Date).ToString('yyyy-MM-dd HH:mm:ss')
+    Add-Content -LiteralPath \$logFile -Value "[\$ts] \$msg" -Encoding UTF8
+  } catch {}
+}
+
+Write-UpdateLog "=== Start Windows Portable Update ==="
+for (\$i = 0; \$i -lt 50; \$i++) {
+  if (-not (Get-Process -Id \$targetPid -ErrorAction SilentlyContinue)) { break }
+  if (\$i -eq 25) { Stop-Process -Id \$targetPid -Force -ErrorAction SilentlyContinue }
+  Start-Sleep -Milliseconds 400
+}
+for (\$pass = 0; \$pass -lt 6; \$pass++) {
+  \$locked = @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object {
+    \$_.ProcessId -ne \$PID -and \$_.ExecutablePath -and \$_.ExecutablePath.StartsWith(\$currentAppDir, [System.StringComparison]::OrdinalIgnoreCase)
+  })
+  if (\$locked.Count -eq 0) { break }
+  foreach (\$lp in \$locked) { Stop-Process -Id \$lp.ProcessId -Force -ErrorAction SilentlyContinue }
+  Start-Sleep -Milliseconds 500
+}
+Start-Sleep -Milliseconds 600
+Copy-Item -Path (Join-Path \$sourceRoot '*') -Destination \$currentAppDir -Recurse -Force
+Write-UpdateLog "Copied files from \$sourceRoot to \$currentAppDir"
+if (Test-Path -LiteralPath \$exePath) {
+  Start-Process -FilePath \$exePath -WorkingDirectory \$currentAppDir
+  Write-UpdateLog "Relaunched \$exePath"
+}
+Remove-Item -LiteralPath \$stagingDir -Recurse -Force -ErrorAction SilentlyContinue
+''';
+  }
+
+  /// Tạo cặp script cập nhật `.deb` trên Ubuntu/Debian:
+  /// - Script ngoài chạy bằng phiên người dùng desktop hiện tại (giữ nguyên Polkit auth subject + DISPLAY/XAUTHORITY/WAYLAND_DISPLAY/DBUS).
+  /// - Chỉ gọi `pkexec` cho đúng phần cài `dpkg -i` bên trong script root, xong tự mở lại GUI sạch bằng chính tài khoản user.
+  @visibleForTesting
+  static ({String userScript, String rootScript}) buildLinuxDebUpdateScripts({
+    required int targetPid,
+    required String debPath,
+    required String rootScriptPath,
+    required String currentHome,
+    required String fallbackExecPath,
+    required String logFilePath,
+  }) {
+    final rootScript = '''#!/bin/bash
+set -e
+DEB_FILE=${_shQuote(debPath)}
+USER_HOME=${_shQuote(currentHome)}
+dpkg -i "\$DEB_FILE" || apt-get install -f -y
+# Bao ve truong hop nang cap tu goi .deb cu co postrm xoa /opt/mxh-tu-dong khi upgrade
+if [ ! -x /opt/mxh-tu-dong/agent_mxh_auto ]; then
+  dpkg -i "\$DEB_FILE" || apt-get install -f -y
+fi
+if [ -n "\$USER_HOME" ] && [ -d "\$USER_HOME/.local/share/mxh-tu-dong" ] && [ -d /opt/mxh-tu-dong ]; then
+  cp -af /opt/mxh-tu-dong/. "\$USER_HOME/.local/share/mxh-tu-dong/" 2>/dev/null || true
+fi
+''';
+
+    final userScript = '''#!/bin/bash
+set -u
+TARGET_PID=$targetPid
+ROOT_SH=${_shQuote(rootScriptPath)}
+DEB_FILE=${_shQuote(debPath)}
+FALLBACK_EXEC=${_shQuote(fallbackExecPath)}
+LOG_FILE=${_shQuote(logFilePath)}
+
+exec >>"\$LOG_FILE" 2>&1
+echo "========================================"
+echo "[AutoUpdate] \$(date -u '+%Y-%m-%dT%H:%M:%SZ') Start Linux .deb update (PID=\$TARGET_PID)"
+
+# 1. Đợi tiến trình cũ thoát hẳn
+for i in \$(seq 1 50); do
+  if [ "\$TARGET_PID" -le 0 ] || ! kill -0 "\$TARGET_PID" 2>/dev/null; then break; fi
+  if [ "\$i" -eq 30 ]; then kill -TERM "\$TARGET_PID" 2>/dev/null || true; fi
+  sleep 0.3
+done
+
+# 2. Chỉ nâng quyền đúng bước dpkg -i (chạy từ phiên user nên Polkit giữ nguyên cửa sổ nhập mật khẩu)
+INSTALL_OK=0
+if [ "\$(id -u)" -eq 0 ]; then
+  bash "\$ROOT_SH" && INSTALL_OK=1
+elif command -v pkexec >/dev/null 2>&1; then
+  pkexec bash "\$ROOT_SH" && INSTALL_OK=1
+else
+  echo "[AutoUpdate] pkexec not found -> opening folder for manual sudo dpkg -i"
+  xdg-open "\$(dirname "\$DEB_FILE")" >/dev/null 2>&1 &
+fi
+
+if [ "\$INSTALL_OK" -eq 1 ]; then
+  echo "[AutoUpdate] .deb installed successfully -> relaunching GUI in user session"
+  sleep 0.5
+  if [ -x /usr/bin/mxh-tu-dong ]; then
+    nohup /usr/bin/mxh-tu-dong </dev/null >/dev/null 2>&1 &
+  elif [ -x /opt/mxh-tu-dong/agent_mxh_auto ]; then
+    nohup /opt/mxh-tu-dong/agent_mxh_auto </dev/null >/dev/null 2>&1 &
+  elif [ -x "\$FALLBACK_EXEC" ]; then
+    nohup "\$FALLBACK_EXEC" </dev/null >/dev/null 2>&1 &
+  fi
+else
+  echo "[AutoUpdate] .deb installation cancelled or failed."
+fi
+''';
+    return (userScript: userScript, rootScript: rootScript);
+  }
+
+  /// Tạo cặp script thay thế atomic `.app` trên macOS (chuẩn `ai.type`: `ditto` atomic + `xattr -cr` + `codesign` + `osascript` admin fallback + `launchctl asuser open -n`).
+  @visibleForTesting
+  static ({String userScript, String rootScript}) buildMacOsUpdateScripts({
+    required int targetPid,
+    required String runningAppPath,
+    required String targetAppPath,
+    required String extractedAppPath,
+    required String stageDirPath,
+    required String archivePath,
+    required String rootScriptPath,
+    required String expectedVersion,
+    required String logFilePath,
+  }) {
+    final rootScript = '''#!/bin/bash
+set -u
+TARGET_APP=${_shQuote(targetAppPath)}
+NEW_APP=${_shQuote(extractedAppPath)}
+EXPECTED_VER=${_shQuote(expectedVersion)}
+ORIG_OWNER="\${1:-}"
+TARGET_PARENT="\$(dirname "\$TARGET_APP")"
+STAGE_SIBLING="\${TARGET_APP}.new_update"
+BAK_APP="\${TARGET_APP}.old_update"
+
+mkdir -p "\$TARGET_PARENT" || exit 1
+rm -rf "\$STAGE_SIBLING" "\$BAK_APP" 2>/dev/null || true
+/usr/bin/ditto "\$NEW_APP" "\$STAGE_SIBLING" || { rm -rf "\$STAGE_SIBLING" 2>/dev/null || true; exit 2; }
+
+if [ -e "\$TARGET_APP" ]; then
+  mv "\$TARGET_APP" "\$BAK_APP" || { rm -rf "\$STAGE_SIBLING" 2>/dev/null || true; exit 3; }
+fi
+
+if ! mv "\$STAGE_SIBLING" "\$TARGET_APP"; then
+  if [ ! -e "\$TARGET_APP" ] && [ -e "\$BAK_APP" ]; then
+    mv "\$BAK_APP" "\$TARGET_APP" 2>/dev/null || true
+  fi
+  rm -rf "\$STAGE_SIBLING" 2>/dev/null || true
+  exit 4
+fi
+
+if [ -n "\$ORIG_OWNER" ]; then
+  chown -R "\$ORIG_OWNER" "\$TARGET_APP" 2>/dev/null || true
+fi
+/usr/bin/xattr -cr "\$TARGET_APP" 2>/dev/null || true
+if ! /usr/bin/codesign --verify --deep --strict "\$TARGET_APP" >/dev/null 2>&1; then
+  /usr/bin/codesign --force --deep --sign - "\$TARGET_APP" >/dev/null 2>&1 || true
+fi
+rm -rf "\$BAK_APP" 2>/dev/null || true
+
+if [ -n "\$EXPECTED_VER" ]; then
+  ACTUAL_VER="\$(/usr/bin/plutil -extract CFBundleShortVersionString raw "\$TARGET_APP/Contents/Info.plist" 2>/dev/null || true)"
+  if [ "\$ACTUAL_VER" != "\$EXPECTED_VER" ]; then
+    echo "[AutoUpdate][root] Version mismatch: actual='\$ACTUAL_VER' expected='\$EXPECTED_VER'" >&2
+    exit 5
+  fi
+fi
+exit 0
+''';
+
+    final userScript = '''#!/bin/bash
+set -u
+PID=$targetPid
+RUNNING_APP=${_shQuote(runningAppPath)}
+TARGET_APP=${_shQuote(targetAppPath)}
+NEW_APP=${_shQuote(extractedAppPath)}
+STAGE_DIR=${_shQuote(stageDirPath)}
+ARCHIVE=${_shQuote(archivePath)}
+ROOT_SH=${_shQuote(rootScriptPath)}
+EXPECTED_VER=${_shQuote(expectedVersion)}
+LOG_FILE=${_shQuote(logFilePath)}
+TARGET_PARENT="\$(dirname "\$TARGET_APP")"
+STAGE_SIBLING="\${TARGET_APP}.new_update"
+BAK_APP="\${TARGET_APP}.old_update"
+UID_NUM="\$(id -u)"
+
+exec >>"\$LOG_FILE" 2>&1
+echo "========================================"
+echo "[AutoUpdate] \$(date -u '+%Y-%m-%dT%H:%M:%SZ') Start macOS update"
+echo "[AutoUpdate] PID=\$PID UID=\$UID_NUM RUNNING_APP=\$RUNNING_APP TARGET_APP=\$TARGET_APP EXPECTED_VER=\$EXPECTED_VER"
+
+for i in \$(seq 1 30); do
+  if [ "\$PID" -le 0 ] || ! kill -0 "\$PID" 2>/dev/null; then break; fi
+  if [ "\$i" -eq 20 ]; then kill -TERM "\$PID" 2>/dev/null || true; fi
+  sleep 0.5
+done
+if [ "\$PID" -gt 0 ] && kill -0 "\$PID" 2>/dev/null; then
+  kill -KILL "\$PID" 2>/dev/null || true
+  sleep 1
+fi
+
+ORIG_OWNER="\$(id -un):\$(id -gn)"
+if [ -e "\$TARGET_APP" ]; then
+  FOUND_OWNER="\$(stat -f '%Su:%Sg' "\$TARGET_APP" 2>/dev/null || true)"
+  if [ -n "\$FOUND_OWNER" ] && [ "\$FOUND_OWNER" != "root:wheel" ]; then
+    ORIG_OWNER="\$FOUND_OWNER"
+  fi
+fi
+
+run_in_gui_session() {
+  if command -v launchctl >/dev/null 2>&1 && [ -n "\$UID_NUM" ]; then
+    /bin/launchctl asuser "\$UID_NUM" "\$@"
+    return \$?
+  fi
+  "\$@"
+  return \$?
+}
+
+verify_installed_version() {
+  [ -f "\$TARGET_APP/Contents/Info.plist" ] || return 1
+  local cur_ver
+  cur_ver="\$(/usr/bin/plutil -extract CFBundleShortVersionString raw "\$TARGET_APP/Contents/Info.plist" 2>/dev/null || true)"
+  echo "[AutoUpdate] Verify Info.plist: actual='\$cur_ver' expected='\$EXPECTED_VER'"
+  if [ -n "\$EXPECTED_VER" ]; then
+    [ "\$cur_ver" = "\$EXPECTED_VER" ]
+    return \$?
+  fi
+  return 0
+}
+
+do_atomic_replace() {
+  mkdir -p "\$TARGET_PARENT" || return 1
+  rm -rf "\$STAGE_SIBLING" "\$BAK_APP" 2>/dev/null || true
+  /usr/bin/ditto "\$NEW_APP" "\$STAGE_SIBLING" || { rm -rf "\$STAGE_SIBLING" 2>/dev/null || true; return 1; }
+  if [ -e "\$TARGET_APP" ]; then
+    mv "\$TARGET_APP" "\$BAK_APP" || { rm -rf "\$STAGE_SIBLING" 2>/dev/null || true; return 1; }
+  fi
+  if ! mv "\$STAGE_SIBLING" "\$TARGET_APP"; then
+    if [ ! -e "\$TARGET_APP" ] && [ -e "\$BAK_APP" ]; then
+      mv "\$BAK_APP" "\$TARGET_APP" 2>/dev/null || true
+    fi
+    rm -rf "\$STAGE_SIBLING" 2>/dev/null || true
+    return 1
+  fi
+  /usr/bin/xattr -cr "\$TARGET_APP" 2>/dev/null || true
+  if ! /usr/bin/codesign --verify --deep --strict "\$TARGET_APP" >/dev/null 2>&1; then
+    /usr/bin/codesign --force --deep --sign - "\$TARGET_APP" >/dev/null 2>&1 || true
+  fi
+  rm -rf "\$BAK_APP" 2>/dev/null || true
+  return 0
+}
+
+REPLACED=0
+if do_atomic_replace && verify_installed_version; then
+  echo "[AutoUpdate] Non-privileged atomic replace succeeded."
+  REPLACED=1
+else
+  echo "[AutoUpdate] Non-privileged replace failed -> escalating via osascript admin dialog..."
+  if [ ! -e "\$TARGET_APP" ] && [ -e "\$BAK_APP" ]; then
+    mv "\$BAK_APP" "\$TARGET_APP" 2>/dev/null || true
+  fi
+  rm -rf "\$STAGE_SIBLING" 2>/dev/null || true
+  if run_in_gui_session /usr/bin/osascript - "\$ROOT_SH" "\$ORIG_OWNER" <<'APPLESCRIPT'
+on run argv
+  set scriptPath to item 1 of argv
+  set ownerArg to item 2 of argv
+  do shell script "/bin/bash " & quoted form of scriptPath & " " & quoted form of ownerArg with administrator privileges
+end run
+APPLESCRIPT
+  then
+    if verify_installed_version; then
+      echo "[AutoUpdate] Privileged atomic replace succeeded."
+      REPLACED=1
+    fi
+  else
+    echo "[AutoUpdate] osascript admin escalation failed or cancelled."
+  fi
+fi
+
+if [ "\$REPLACED" -eq 1 ]; then
+  /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "\$TARGET_APP" 2>/dev/null || true
+  touch "\$TARGET_APP" 2>/dev/null || true
+  rm -rf "\$STAGE_DIR" "\$ARCHIVE" "\$ROOT_SH" 2>/dev/null || true
+  sleep 1
+  echo "[AutoUpdate] Launching updated app: \$TARGET_APP"
+  run_in_gui_session /usr/bin/open -n "\$TARGET_APP" || /usr/bin/open -n "\$TARGET_APP" || true
+  LAUNCHED=0
+  for i in \$(seq 1 12); do
+    if pgrep -f "\$TARGET_APP/Contents/MacOS/" >/dev/null 2>&1; then
+      LAUNCHED=1
+      break
+    fi
+    sleep 0.5
+  done
+  if [ "\$LAUNCHED" -eq 0 ]; then
+    run_in_gui_session /usr/bin/open "\$TARGET_APP" || /usr/bin/open "\$TARGET_APP" || true
+    sleep 2
+    if ! pgrep -f "\$TARGET_APP/Contents/MacOS/" >/dev/null 2>&1; then
+      BIN_PATH="\$TARGET_APP/Contents/MacOS/agent_mxh_auto"
+      if [ ! -x "\$BIN_PATH" ]; then
+        BIN_PATH="\$(find "\$TARGET_APP/Contents/MacOS" -maxdepth 1 -type f -perm +111 | head -n 1)"
+      fi
+      if [ -n "\$BIN_PATH" ] && [ -x "\$BIN_PATH" ]; then
+        nohup "\$BIN_PATH" >/dev/null 2>&1 &
+      fi
+    fi
+  fi
+else
+  echo "[AutoUpdate] FAILED to replace \$TARGET_APP -> opening staging folder."
+  run_in_gui_session /usr/bin/open "\$STAGE_DIR" || /usr/bin/open "\$STAGE_DIR" || true
+fi
+''';
+    return (userScript: userScript, rootScript: rootScript);
+  }
+
+  String? _findRunningMacAppBundle(String executablePath) {
+    String cur = executablePath;
+    for (int i = 0; i < 8; i++) {
+      final parent = p.dirname(cur);
+      if (parent == cur) break;
+      if (parent.toLowerCase().endsWith('.app')) return parent;
+      cur = parent;
+    }
+    return null;
+  }
+
+  Directory? _findAppBundleInDir(Directory dir) {
+    if (!dir.existsSync()) return null;
+    for (final entity in dir.listSync()) {
+      if (entity is Directory && entity.path.toLowerCase().endsWith('.app')) {
+        return entity;
+      }
+    }
+    for (final entity in dir.listSync()) {
+      if (entity is Directory) {
+        for (final sub in entity.listSync()) {
+          if (sub is Directory && sub.path.toLowerCase().endsWith('.app')) {
+            return sub;
+          }
+        }
+      }
+    }
+    return null;
+  }
+
   /// Khởi chạy quy trình cài đặt gói cập nhật đã tải xuống và tự khởi động lại ứng dụng.
   Future<AppUpdateInstallResult> installDownloadedUpdate(
     File downloadedFile, {
     String? packageKind,
+    String? expectedVersion,
   }) async {
     if (!downloadedFile.existsSync()) {
       return const AppUpdateInstallResult(
@@ -1207,37 +1715,33 @@ class AppUpdateService extends ChangeNotifier {
 
     final lower = downloadedFile.path.toLowerCase();
     final kind = packageKind ?? classifyAssetForPlatform(p.basename(downloadedFile.path), _resolvePlatformKey())?.kind;
+    final updatesRoot = resolveUpdatesDirectory();
 
     // 1. WINDOWS
     if (Platform.isWindows) {
+      final exePath = Platform.resolvedExecutable;
+      final currentAppDir = p.dirname(exePath);
+      final logPath = p.join(updatesRoot.path, 'update-windows.log');
+
       if (kind == 'windows_setup' || lower.endsWith('.exe')) {
-        final exePath = Platform.resolvedExecutable;
         final scriptFile = File(p.join(downloadedFile.parent.path, 'apply_setup_update.ps1'));
-        final psScript = '''
-\$ErrorActionPreference = 'SilentlyContinue'
-\$targetPid = $pid
-for (\$i = 0; \$i -lt 40; \$i++) {
-  if (-not (Get-Process -Id \$targetPid -ErrorAction SilentlyContinue)) { break }
-  Start-Sleep -Milliseconds 400
-}
-\$proc = Start-Process -FilePath "${downloadedFile.path}" -ArgumentList '/SILENT','/SUPPRESSMSGBOXES','/NORESTART','/SP-','/CLOSEAPPLICATIONS' -Wait -PassThru
-Start-Sleep -Milliseconds 1200
-if (\$proc.ExitCode -eq 0 -and -not (Get-Process -Name 'agent_mxh_auto' -ErrorAction SilentlyContinue)) {
-  if (Test-Path "$exePath") {
-    Start-Process -FilePath "$exePath"
-  }
-}
-''';
-        await scriptFile.writeAsString(psScript, flush: true);
+        final psScript = buildWindowsSetupUpdateScript(
+          targetPid: pid,
+          installerPath: downloadedFile.path,
+          exePath: exePath,
+          installDir: currentAppDir,
+          logFilePath: logPath,
+        );
+        await writeUtf8BomFile(scriptFile, psScript);
         await Process.start(
-          'powershell',
+          'powershell.exe',
           ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden', '-File', scriptFile.path],
           mode: ProcessStartMode.detached,
         );
         return const AppUpdateInstallResult(
           started: true,
           shouldExitApp: true,
-          message: 'Đang chạy trình cài đặt phiên bản mới, ứng dụng sẽ tự khởi động lại sau ít giây...',
+          message: 'Đang chạy trình cài đặt phiên bản mới (xác nhận UAC nếu hệ thống hỏi), ứng dụng sẽ tự mở lại sau ít giây...',
         );
       }
 
@@ -1248,24 +1752,18 @@ if (\$proc.ExitCode -eq 0 -and -not (Get-Process -Name 'agent_mxh_auto' -ErrorAc
 
         await extractFileToDisk(downloadedFile.path, stagingDir.path);
         final sourceRoot = _resolveExtractedBundleRoot(stagingDir, 'agent_mxh_auto.exe');
-        final currentAppDir = p.dirname(Platform.resolvedExecutable);
-        final exePath = Platform.resolvedExecutable;
-        final scriptFile = File(p.join(downloadedFile.parent.path, 'apply_update.ps1'));
-        final psScript = '''
-\$ErrorActionPreference = 'SilentlyContinue'
-\$targetPid = $pid
-for (\$i = 0; \$i -lt 60; \$i++) {
-  if (-not (Get-Process -Id \$targetPid -ErrorAction SilentlyContinue)) { break }
-  Start-Sleep -Milliseconds 500
-}
-Start-Sleep -Milliseconds 600
-Copy-Item -Path "${sourceRoot.path}\\*" -Destination "$currentAppDir" -Recurse -Force
-Start-Process -FilePath "$exePath"
-Remove-Item -Path "${stagingDir.path}" -Recurse -Force
-''';
-        await scriptFile.writeAsString(psScript, flush: true);
+        final scriptFile = File(p.join(downloadedFile.parent.path, 'apply_portable_update.ps1'));
+        final psScript = buildWindowsPortableUpdateScript(
+          targetPid: pid,
+          sourceRootPath: sourceRoot.path,
+          stagingDirPath: stagingDir.path,
+          currentAppDir: currentAppDir,
+          exePath: exePath,
+          logFilePath: logPath,
+        );
+        await writeUtf8BomFile(scriptFile, psScript);
         await Process.start(
-          'powershell',
+          'powershell.exe',
           ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden', '-File', scriptFile.path],
           mode: ProcessStartMode.detached,
         );
@@ -1279,55 +1777,34 @@ Remove-Item -Path "${stagingDir.path}" -Recurse -Force
 
     // 2. LINUX (Ubuntu / Debian)
     if (Platform.isLinux) {
-      final currentUser = Platform.environment['USER'] ?? '';
       final currentHome = Platform.environment['HOME'] ?? '';
-      final display = Platform.environment['DISPLAY'] ?? ':0';
-      if (kind == 'linux_deb' || lower.endsWith('.deb')) {
-        final scriptFile = File(p.join(downloadedFile.parent.path, 'apply_deb_update.sh'));
-        final shScript = '''#!/bin/bash
-set -e
-TARGET_PID=$pid
-for i in \$(seq 1 40); do
-  if ! kill -0 "\$TARGET_PID" 2>/dev/null; then break; fi
-  sleep 0.3
-done
-dpkg -i "${downloadedFile.path}" || apt-get install -f -y
-# Bao ve truong hop nang cap tu goi .deb cu co postrm xoa /opt/mxh-tu-dong khi upgrade
-if [ ! -x /opt/mxh-tu-dong/agent_mxh_auto ]; then
-  dpkg -i "${downloadedFile.path}" || apt-get install -f -y
-fi
-if [ -n "$currentHome" ] && [ -d "$currentHome/.local/share/mxh-tu-dong" ] && [ -d /opt/mxh-tu-dong ]; then
-  cp -af /opt/mxh-tu-dong/. "$currentHome/.local/share/mxh-tu-dong/" 2>/dev/null || true
-fi
-if [ -n "$currentUser" ] && [ -x /usr/bin/mxh-tu-dong ]; then
-  su - "$currentUser" -c "DISPLAY=$display nohup /usr/bin/mxh-tu-dong >/dev/null 2>&1 &" || true
-fi
-''';
-        await scriptFile.writeAsString(shScript, flush: true);
-        await Process.run('chmod', ['+x', scriptFile.path]);
+      final logPath = p.join(updatesRoot.path, 'update-linux.log');
 
-        final hasPkexec = (await Process.run('which', ['pkexec'])).exitCode == 0;
-        if (hasPkexec) {
-          await Process.start(
-            'pkexec',
-            ['bash', scriptFile.path],
-            mode: ProcessStartMode.detached,
-          );
-          return const AppUpdateInstallResult(
-            started: true,
-            shouldExitApp: true,
-            message: 'Hệ thống sẽ hỏi mật khẩu Ubuntu để cài gói .deb mới và tự mở lại Diễn viên MXH.',
-          );
-        }
+      if (kind == 'linux_deb' || lower.endsWith('.deb')) {
+        final rootScriptFile = File(p.join(downloadedFile.parent.path, 'apply_deb_root.sh'));
+        final userScriptFile = File(p.join(downloadedFile.parent.path, 'apply_deb_update.sh'));
+        final scripts = buildLinuxDebUpdateScripts(
+          targetPid: pid,
+          debPath: downloadedFile.path,
+          rootScriptPath: rootScriptFile.path,
+          currentHome: currentHome,
+          fallbackExecPath: Platform.resolvedExecutable,
+          logFilePath: logPath,
+        );
+        await rootScriptFile.writeAsString(scripts.rootScript, flush: true);
+        await userScriptFile.writeAsString(scripts.userScript, flush: true);
+        await Process.run('chmod', ['+x', rootScriptFile.path, userScriptFile.path]);
+
+        // Chạy script ở phiên desktop user hiện tại (KHÔNG chạy pkexec trực tiếp khi app sắp exit(0))
         await Process.start(
-          'xdg-open',
-          [downloadedFile.parent.path],
+          'bash',
+          [userScriptFile.path],
           mode: ProcessStartMode.detached,
         );
-        return AppUpdateInstallResult(
+        return const AppUpdateInstallResult(
           started: true,
-          shouldExitApp: false,
-          message: 'Đã tải xong gói cập nhật tại ${downloadedFile.path}. Hãy chạy: sudo dpkg -i "${downloadedFile.path}"',
+          shouldExitApp: true,
+          message: 'Hệ thống sẽ hỏi mật khẩu Ubuntu để cài gói .deb mới và tự khởi động lại Diễn viên MXH.',
         );
       }
 
@@ -1350,30 +1827,34 @@ fi
         final exePath = Platform.resolvedExecutable;
         final needsRoot = !_isDirectoryWritable(currentAppDir);
 
-        final launchCmd = (needsRoot && currentUser.isNotEmpty)
-            ? 'su - "$currentUser" -c "DISPLAY=$display nohup \\"$exePath\\" >/dev/null 2>&1 &" || true'
-            : 'nohup "$exePath" >/dev/null 2>&1 &';
-        final scriptFile = File(p.join(downloadedFile.parent.path, 'apply_linux_portable.sh'));
-        final shScript = '''#!/bin/bash
+        final rootCopyFile = File(p.join(downloadedFile.parent.path, 'apply_linux_portable_root.sh'));
+        final userScriptFile = File(p.join(downloadedFile.parent.path, 'apply_linux_portable.sh'));
+        final rootCopyScript = '''#!/bin/bash
 set -e
+cp -af ${_shQuote('${sourceRoot.path}/.')} ${_shQuote('$currentAppDir/')}
+chmod +x ${_shQuote(exePath)} 2>/dev/null || true
+''';
+        final copyCmd = needsRoot
+            ? 'if command -v pkexec >/dev/null 2>&1; then pkexec bash ${_shQuote(rootCopyFile.path)}; else bash ${_shQuote(rootCopyFile.path)}; fi'
+            : 'bash ${_shQuote(rootCopyFile.path)}';
+        final userScript = '''#!/bin/bash
+set -u
 TARGET_PID=$pid
-for i in \$(seq 1 40); do
+LOG_FILE=${_shQuote(logPath)}
+exec >>"\$LOG_FILE" 2>&1
+for i in \$(seq 1 50); do
   if ! kill -0 "\$TARGET_PID" 2>/dev/null; then break; fi
   sleep 0.3
 done
-cp -af "${sourceRoot.path}/." "$currentAppDir/"
-chmod +x "$exePath" 2>/dev/null || true
-rm -rf "${stagingDir.path}"
-$launchCmd
+$copyCmd
+rm -rf ${_shQuote(stagingDir.path)}
+nohup ${_shQuote(exePath)} </dev/null >/dev/null 2>&1 &
 ''';
-        await scriptFile.writeAsString(shScript, flush: true);
-        await Process.run('chmod', ['+x', scriptFile.path]);
+        await rootCopyFile.writeAsString(rootCopyScript, flush: true);
+        await userScriptFile.writeAsString(userScript, flush: true);
+        await Process.run('chmod', ['+x', rootCopyFile.path, userScriptFile.path]);
 
-        if (needsRoot && (await Process.run('which', ['pkexec'])).exitCode == 0) {
-          await Process.start('pkexec', ['bash', scriptFile.path], mode: ProcessStartMode.detached);
-        } else {
-          await Process.start('bash', [scriptFile.path], mode: ProcessStartMode.detached);
-        }
+        await Process.start('bash', [userScriptFile.path], mode: ProcessStartMode.detached);
         return const AppUpdateInstallResult(
           started: true,
           shouldExitApp: true,
@@ -1382,13 +1863,96 @@ $launchCmd
       }
     }
 
-    // 3. MACOS hoặc fallback mở thư mục chứa tệp vừa tải
+    // 3. MACOS (.dmg / .zip -> giải nén, thay thế atomic .app, gỡ quarantine xattr, ký ad-hoc & mở lại qua Aqua session)
     if (Platform.isMacOS) {
-      await Process.start('open', [downloadedFile.path], mode: ProcessStartMode.detached);
-      return AppUpdateInstallResult(
+      final stagingDir = Directory(p.join(downloadedFile.parent.path, 'staging_macos'));
+      if (stagingDir.existsSync()) stagingDir.deleteSync(recursive: true);
+      stagingDir.createSync(recursive: true);
+
+      Directory? extractedApp;
+      if (lower.endsWith('.dmg')) {
+        final mountDir = Directory(p.join(stagingDir.path, 'mnt'));
+        mountDir.createSync(recursive: true);
+        final attachRes = await Process.run('hdiutil', [
+          'attach',
+          '-nobrowse',
+          '-readonly',
+          '-mountpoint',
+          mountDir.path,
+          downloadedFile.path,
+        ]);
+        if (attachRes.exitCode != 0) {
+          throw Exception('Không thể gắn tệp DMG cập nhật: ${attachRes.stderr}');
+        }
+        try {
+          final mountedApp = _findAppBundleInDir(mountDir);
+          if (mountedApp == null) {
+            throw Exception('Không tìm thấy gói .app bên trong tệp DMG vừa tải.');
+          }
+          final copiedAppPath = p.join(stagingDir.path, p.basename(mountedApp.path));
+          final copyRes = await Process.run('/usr/bin/ditto', [mountedApp.path, copiedAppPath]);
+          if (copyRes.exitCode != 0) {
+            throw Exception('Không thể sao chép gói .app từ DMG: ${copyRes.stderr}');
+          }
+          extractedApp = Directory(copiedAppPath);
+        } finally {
+          await Process.run('hdiutil', ['detach', mountDir.path, '-force']);
+        }
+      } else if (lower.endsWith('.zip')) {
+        final unzipRes = await Process.run('/usr/bin/ditto', ['-xk', downloadedFile.path, stagingDir.path]);
+        if (unzipRes.exitCode != 0) {
+          throw Exception('Giải nén gói cập nhật macOS ZIP thất bại: ${unzipRes.stderr}');
+        }
+        extractedApp = _findAppBundleInDir(stagingDir);
+      }
+
+      if (extractedApp == null || !extractedApp.existsSync()) {
+        await Process.start('open', [downloadedFile.path], mode: ProcessStartMode.detached);
+        return AppUpdateInstallResult(
+          started: true,
+          shouldExitApp: false,
+          message: 'Đã mở tệp cài đặt macOS: ${p.basename(downloadedFile.path)}',
+        );
+      }
+
+      await Process.run('/usr/bin/xattr', ['-cr', extractedApp.path]);
+
+      final runningApp = _findRunningMacAppBundle(Platform.resolvedExecutable);
+      final isReadOnlyOrTranslocated = runningApp != null &&
+          (runningApp.startsWith('/Volumes/') || runningApp.contains('/AppTranslocation/'));
+      final targetAppPath = (runningApp == null || isReadOnlyOrTranslocated)
+          ? '/Applications/Diễn viên MXH.app'
+          : runningApp;
+      final normalizedVer = (expectedVersion ?? '')
+          .trim()
+          .replaceFirst(RegExp(r'^[vV]'), '')
+          .split('+')
+          .first
+          .trim();
+      final rootScriptFile = File(p.join(downloadedFile.parent.path, 'apply_mac_root.sh'));
+      final userScriptFile = File(p.join(downloadedFile.parent.path, 'apply_mac_update.sh'));
+      final logPath = p.join(updatesRoot.path, 'update-macos.log');
+
+      final scripts = buildMacOsUpdateScripts(
+        targetPid: pid,
+        runningAppPath: runningApp ?? targetAppPath,
+        targetAppPath: targetAppPath,
+        extractedAppPath: extractedApp.path,
+        stageDirPath: stagingDir.path,
+        archivePath: downloadedFile.path,
+        rootScriptPath: rootScriptFile.path,
+        expectedVersion: normalizedVer,
+        logFilePath: logPath,
+      );
+      await rootScriptFile.writeAsString(scripts.rootScript, flush: true);
+      await userScriptFile.writeAsString(scripts.userScript, flush: true);
+      await Process.run('chmod', ['+x', rootScriptFile.path, userScriptFile.path]);
+
+      await Process.start('/bin/bash', [userScriptFile.path], mode: ProcessStartMode.detached);
+      return const AppUpdateInstallResult(
         started: true,
-        shouldExitApp: false,
-        message: 'Đã tải xong và mở tệp cài đặt macOS: ${p.basename(downloadedFile.path)}',
+        shouldExitApp: true,
+        message: 'Đã chuẩn bị bản macOS mới, ứng dụng sẽ tự thay thế và khởi động lại ngay bây giờ...',
       );
     }
 

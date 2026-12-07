@@ -437,4 +437,91 @@ void main() {
       expect(downloadHits, 1);
     });
   });
+
+  group('AppUpdateService - OS Install & Relaunch Scripts (Windows / Linux / macOS)', () {
+    test('Windows setup/portable scripts ghi đúng UTF-8 BOM, giữ nguyên đường dẫn tiếng Việt và hỗ trợ UAC', () async {
+      final tempDir = await Directory.systemTemp.createTemp('mxh_win_script_test_');
+      addTearDown(() {
+        if (tempDir.existsSync()) tempDir.deleteSync(recursive: true);
+      });
+
+      final ps = AppUpdateService.buildWindowsSetupUpdateScript(
+        targetPid: 4321,
+        installerPath: r'C:\Users\Admin\.agent_mxh_auto\updates\1.3.2\MXH-Tu-Dong-Setup-x64-1.3.2.exe',
+        exePath: r'C:\Program Files\Diễn viên MXH\agent_mxh_auto.exe',
+        installDir: r'C:\Program Files\Diễn viên MXH',
+        logFilePath: r'C:\Users\Admin\.agent_mxh_auto\updates\update-windows.log',
+      );
+      final psFile = File('${tempDir.path}/apply_setup_update.ps1');
+      await AppUpdateService.writeUtf8BomFile(psFile, ps);
+
+      final rawBytes = await psFile.readAsBytes();
+      expect(rawBytes.take(3).toList(), [0xEF, 0xBB, 0xBF]);
+      final decoded = utf8.decode(rawBytes.sublist(3));
+      expect(decoded, contains(r'C:\Program Files\Diễn viên MXH'));
+      expect(decoded, contains('-Verb RunAs'));
+      expect(decoded, contains('"/DIR=`"\$installDir`""'));
+      expect(decoded, contains('Start-Process -FilePath \$launchExe'));
+
+      final portablePs = AppUpdateService.buildWindowsPortableUpdateScript(
+        targetPid: 4321,
+        sourceRootPath: r'C:\Users\Admin\.agent_mxh_auto\updates\1.3.2\staging_win',
+        stagingDirPath: r'C:\Users\Admin\.agent_mxh_auto\updates\1.3.2\staging_win',
+        currentAppDir: r'D:\Tools\Diễn viên MXH',
+        exePath: r'D:\Tools\Diễn viên MXH\agent_mxh_auto.exe',
+        logFilePath: r'C:\Users\Admin\.agent_mxh_auto\updates\update-windows.log',
+      );
+      expect(portablePs, contains(r'D:\Tools\Diễn viên MXH'));
+      expect(portablePs, contains('Copy-Item -Path (Join-Path \$sourceRoot \'*\')'));
+    });
+
+    test('Linux .deb và macOS .dmg/.zip update scripts hợp lệ cú pháp bash -n và giữ đúng phiên GUI', () async {
+      final tempDir = await Directory.systemTemp.createTemp('mxh_unix_script_test_');
+      addTearDown(() {
+        if (tempDir.existsSync()) tempDir.deleteSync(recursive: true);
+      });
+
+      final linuxScripts = AppUpdateService.buildLinuxDebUpdateScripts(
+        targetPid: 9999,
+        debPath: '/home/user/.agent_mxh_auto/updates/1.3.2/mxh-tu-dong_1.3.2_amd64.deb',
+        rootScriptPath: '${tempDir.path}/apply_deb_root.sh',
+        currentHome: '/home/user',
+        fallbackExecPath: '/opt/mxh-tu-dong/agent_mxh_auto',
+        logFilePath: '${tempDir.path}/update-linux.log',
+      );
+      final linRoot = File('${tempDir.path}/apply_deb_root.sh')..writeAsStringSync(linuxScripts.rootScript);
+      final linUser = File('${tempDir.path}/apply_deb_update.sh')..writeAsStringSync(linuxScripts.userScript);
+
+      expect(linuxScripts.userScript, contains('pkexec bash "\$ROOT_SH"'));
+      expect(linuxScripts.userScript, contains('nohup /usr/bin/mxh-tu-dong'));
+      expect(linuxScripts.userScript, isNot(contains('su - ')));
+
+      final macScripts = AppUpdateService.buildMacOsUpdateScripts(
+        targetPid: 8888,
+        runningAppPath: '/Applications/Diễn viên MXH.app',
+        targetAppPath: '/Applications/Diễn viên MXH.app',
+        extractedAppPath: '/Users/u/.agent_mxh_auto/updates/1.3.2/staging_macos/Diễn viên MXH.app',
+        stageDirPath: '/Users/u/.agent_mxh_auto/updates/1.3.2/staging_macos',
+        archivePath: '/Users/u/.agent_mxh_auto/updates/1.3.2/MXH-Tu-Dong-macOS-1.3.2.dmg',
+        rootScriptPath: '${tempDir.path}/apply_mac_root.sh',
+        expectedVersion: '1.3.2',
+        logFilePath: '${tempDir.path}/update-macos.log',
+      );
+      final macRoot = File('${tempDir.path}/apply_mac_root.sh')..writeAsStringSync(macScripts.rootScript);
+      final macUser = File('${tempDir.path}/apply_mac_update.sh')..writeAsStringSync(macScripts.userScript);
+
+      expect(macScripts.userScript, contains('/usr/bin/ditto'));
+      expect(macScripts.userScript, contains('/usr/bin/xattr -cr'));
+      expect(macScripts.userScript, contains('/usr/bin/codesign --force --deep --sign -'));
+      expect(macScripts.userScript, contains('with administrator privileges'));
+      expect(macScripts.userScript, contains('/usr/bin/open -n "\$TARGET_APP"'));
+
+      if (!Platform.isWindows) {
+        for (final f in [linRoot, linUser, macRoot, macUser]) {
+          final check = await Process.run('bash', ['-n', f.path]);
+          expect(check.exitCode, 0, reason: 'bash -n failed for ${f.path}: ${check.stderr}');
+        }
+      }
+    });
+  });
 }
