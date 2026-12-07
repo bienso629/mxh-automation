@@ -3471,22 +3471,11 @@ for root, _, files in os.walk(target_dir):
     } else {
       if (startUrl != null && startUrl.trim().isNotEmpty) {
         try {
-          await Process.run(
-            adbBin,
-            [
-              '-s',
-              serial,
-              'shell',
-              'am',
-              'start',
-              '-a',
-              'android.intent.action.VIEW',
-              '-d',
-              startUrl.trim(),
-            ],
-            stdoutEncoding: null,
-            stderrEncoding: null,
-          ).timeout(const Duration(seconds: 3));
+          await SmartAutoClickerService.openUrlInNativeAppStatic(
+            adbExe: adbBin,
+            serial: serial,
+            targetAppOrUrl: startUrl.trim(),
+          ).timeout(const Duration(seconds: 8));
         } catch (_) {}
       }
       if (!skipAutoClickerAutoStart) {
@@ -3879,22 +3868,11 @@ for root, _, files in os.walk(target_dir):
           unawaited(() async {
             try {
               final adbBin = await _findAdbExecutable();
-              await Process.run(
-                adbBin,
-                [
-                  '-s',
-                  activeSerial,
-                  'shell',
-                  'am',
-                  'start',
-                  '-a',
-                  'android.intent.action.VIEW',
-                  '-d',
-                  startUrl.trim(),
-                ],
-                stdoutEncoding: null,
-                stderrEncoding: null,
-              ).timeout(const Duration(seconds: 3));
+              await SmartAutoClickerService.openUrlInNativeAppStatic(
+                adbExe: adbBin,
+                serial: activeSerial,
+                targetAppOrUrl: startUrl.trim(),
+              ).timeout(const Duration(seconds: 8));
             } catch (_) {}
           }());
         }
@@ -4008,12 +3986,11 @@ for root, _, files in os.walk(target_dir):
               );
             } else {
               if (startUrl != null && startUrl.trim().isNotEmpty) {
-                await Process.run(
-                  adbBin,
-                  ['-s', addr, 'shell', 'am', 'start', '-a', 'android.intent.action.VIEW', '-d', startUrl.trim()],
-                  stdoutEncoding: null,
-                  stderrEncoding: null,
-                ).timeout(const Duration(seconds: 3));
+                await SmartAutoClickerService.openUrlInNativeAppStatic(
+                  adbExe: adbBin,
+                  serial: addr,
+                  targetAppOrUrl: startUrl.trim(),
+                ).timeout(const Duration(seconds: 8));
               }
               if (!skipAutoClickerAutoStart) {
                 await _autoStartSmartClickerForDevice(
@@ -4480,12 +4457,11 @@ for root, _, files in os.walk(target_dir):
         } else {
           if (!skipAutoClickerAutoStart && startUrl != null && startUrl.trim().isNotEmpty) {
             try {
-              await Process.run(
-                adbBin,
-                ['-s', serial, 'shell', 'am', 'start', '-a', 'android.intent.action.VIEW', '-d', startUrl.trim()],
-                stdoutEncoding: null,
-                stderrEncoding: null,
-              ).timeout(const Duration(seconds: 3));
+              await SmartAutoClickerService.openUrlInNativeAppStatic(
+                adbExe: adbBin,
+                serial: serial,
+                targetAppOrUrl: startUrl.trim(),
+              ).timeout(const Duration(seconds: 8));
             } catch (_) {}
           }
           if (!skipAutoClickerAutoStart) {

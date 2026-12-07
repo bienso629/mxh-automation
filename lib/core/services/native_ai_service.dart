@@ -13,6 +13,7 @@ import 'task_notification_service.dart';
 import 'database_service.dart';
 import 'local_config_service.dart';
 import 'persona_service.dart';
+import 'smart_autoclicker_service.dart';
 import 'smart_scenario_builder_service.dart';
 import 'socks5_proxy_service.dart';
 
@@ -1423,16 +1424,15 @@ CÁC NGUYÊN TẮC HOẠT ĐỘNG:
                         }
                       } catch (_) {}
 
-                      // 2. Mở URL hoặc App nếu có video_url
+                      // 2. Mở URL hoặc App trực tiếp trong ứng dụng MXH native (không đẩy sang Chrome)
                       if (vUrl != null && vUrl.isNotEmpty) {
-                        if (actionPlatform == 'facebook') {
-                          // Thử mở deep link Facebook Reel
-                          await Process.run(adbExe, ['-s', serial, 'shell', 'am', 'start', '-a', 'android.intent.action.VIEW', '-d', vUrl, 'com.facebook.katana']);
-                        } else if (actionPlatform == 'tiktok') {
-                          await Process.run(adbExe, ['-s', serial, 'shell', 'am', 'start', '-a', 'android.intent.action.VIEW', '-d', vUrl, 'com.zhiliaoapp.musically']);
-                        } else {
-                          await Process.run(adbExe, ['-s', serial, 'shell', 'am', 'start', '-a', 'android.intent.action.VIEW', '-d', vUrl]);
-                        }
+                        final targetSpec = SocialPlatformSpec.resolve(platformOrHint: actionPlatform);
+                        await SmartAutoClickerService.openUrlInNativeAppStatic(
+                          adbExe: adbExe,
+                          serial: serial,
+                          targetAppOrUrl: vUrl,
+                          platformSpec: targetSpec,
+                        );
                         // Chờ mở app và tự xử lý pop-up "Always / Open with" nếu có
                         await Future.delayed(const Duration(milliseconds: 1500));
                         try {
@@ -1675,6 +1675,28 @@ CÁC NGUYÊN TẮC HOẠT ĐỘNG:
                           needsScreenshot: parsedTrace.actions.first.actionType == RecordedTraceActionType.tap,
                         );
                       } catch (_) {}
+                    }
+
+                    // Chặn lỗi mở nhầm Chrome trên Android/LDPlayer khi AI gọi `am start -a android.intent.action.VIEW -d <link MXH>`
+                    final interceptedSocialUrl = (effectiveSerial != null && effectiveSerial.isNotEmpty)
+                        ? SmartAutoClickerService.extractSocialViewUrlFromAdbCommand(adbCmd)
+                        : null;
+                    if (interceptedSocialUrl != null && effectiveSerial != null) {
+                      final nativeRes = await SmartAutoClickerService.openUrlInNativeAppStatic(
+                        adbExe: adbBin,
+                        serial: effectiveSerial,
+                        targetAppOrUrl: interceptedSocialUrl,
+                      );
+                      if (nativeRes.opened) {
+                        touchedAdbSerials.add(effectiveSerial);
+                        final pkgNote = nativeRes.resolvedPackage != null
+                            ? ' (đã định tuyến thẳng vào ứng dụng ${nativeRes.resolvedPackage})'
+                            : '';
+                        toolOutput = 'Exit Code: 0$pkgNote\nSTDOUT:\n${nativeRes.output}';
+                      } else {
+                        toolOutput = 'Exit Code: 1\nSTDERR:\n${nativeRes.output}';
+                      }
+                      break;
                     }
 
                     final procRes = await Process.run(adbBin, args);

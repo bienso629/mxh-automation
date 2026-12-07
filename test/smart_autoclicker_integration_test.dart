@@ -1549,5 +1549,132 @@ void main() {
       // Tích checkbox "Don't show again" (250,820) rồi bấm "Start now" (690,920)
       expect(tappedPoints, ['250,820', '690,920']);
     });
+
+    test('openTargetInNativeApp mở link Page Facebook bằng app Facebook (fb://facewebmodal + -p com.facebook.katana / lite), không rơi sang Chrome', () async {
+      // 1. Trường hợp LDPlayer cài Facebook chính (com.facebook.katana)
+      final katanaCmds = <String>[];
+      final katanaSvc = SmartAutoClickerService(
+        commandRunner: (exe, args) async {
+          final joined = args.join(' ');
+          katanaCmds.add(joined);
+          if (joined.contains('pm list packages')) {
+            return ProcessResult(0, 0, 'package:com.android.chrome\npackage:com.facebook.katana\n', '');
+          }
+          return ProcessResult(0, 0, 'Starting: Intent { act=android.intent.action.VIEW }\n', '');
+        },
+      );
+
+      final resPage = await katanaSvc.openTargetInNativeApp(
+        adbExe: 'adb',
+        serial: 'emulator-5554',
+        targetAppOrUrl: 'https://www.facebook.com/VnExpress.net',
+      );
+      expect(resPage.opened, isTrue);
+      expect(resPage.resolvedPackage, 'com.facebook.katana');
+      expect(
+        katanaCmds.any(
+          (c) =>
+              c.contains("-d 'fb://facewebmodal/f?href=https%3A%2F%2Fwww.facebook.com%2FVnExpress.net'") &&
+              c.contains('-p com.facebook.katana'),
+        ),
+        isTrue,
+      );
+
+      // 2. Trang chủ Facebook -> mở thẳng fb://feed trong com.facebook.katana
+      expect(
+        SmartAutoClickerService.buildFacebookDeepLinkUri('https://www.facebook.com/'),
+        'fb://feed',
+      );
+
+      // 3. Trường hợp LDPlayer chỉ cài Facebook Lite (com.facebook.lite)
+      final liteCmds = <String>[];
+      final liteSvc = SmartAutoClickerService(
+        commandRunner: (exe, args) async {
+          final joined = args.join(' ');
+          liteCmds.add(joined);
+          if (joined.contains('pm list packages')) {
+            return ProcessResult(0, 0, 'package:com.android.chrome\npackage:com.facebook.lite\n', '');
+          }
+          return ProcessResult(0, 0, 'Starting: Intent\n', '');
+        },
+      );
+      final resLite = await liteSvc.openTargetInNativeApp(
+        adbExe: 'adb',
+        serial: 'emulator-5554',
+        targetAppOrUrl: 'https://www.facebook.com/VnExpress.net',
+      );
+      expect(resLite.opened, isTrue);
+      expect(resLite.resolvedPackage, 'com.facebook.lite');
+      expect(
+        liteCmds.any((c) => c.contains('-d https://www.facebook.com/VnExpress.net -p com.facebook.lite')),
+        isTrue,
+      );
+
+      // 4. Trường hợp com.facebook.katana từ chối deep link -> thử https + -p com.facebook.katana rồi monkey (KHÔNG mở Chrome)
+      final fallbackCmds = <String>[];
+      final fallbackSvc = SmartAutoClickerService(
+        commandRunner: (exe, args) async {
+          final joined = args.join(' ');
+          fallbackCmds.add(joined);
+          if (joined.contains('pm list packages')) {
+            return ProcessResult(0, 0, 'package:com.android.chrome\npackage:com.facebook.katana\n', '');
+          }
+          if (joined.contains('am start')) {
+            return ProcessResult(0, 0, '', 'Error: Activity not started, unable to resolve Intent');
+          }
+          return ProcessResult(0, 0, 'Events injected: 1\n', '');
+        },
+      );
+      final resFallback = await fallbackSvc.openTargetInNativeApp(
+        adbExe: 'adb',
+        serial: 'emulator-5554',
+        targetAppOrUrl: 'https://www.facebook.com/SomePage',
+      );
+      expect(resFallback.opened, isTrue);
+      expect(resFallback.resolvedPackage, 'com.facebook.katana');
+      expect(fallbackCmds.any((c) => c.contains('monkey -p com.facebook.katana')), isTrue);
+      // Đảm bảo không có lệnh am start trần nào không có -p đẩy sang Chrome
+      expect(fallbackCmds.where((c) => c.contains('am start') && !c.contains('-p ')), isEmpty);
+
+      // 5. Trường hợp thiết bị thật sự CHƯA cài Facebook -> mới tạm mở bằng trình duyệt mặc định
+      final noAppCmds = <String>[];
+      final noAppSvc = SmartAutoClickerService(
+        commandRunner: (exe, args) async {
+          final joined = args.join(' ');
+          noAppCmds.add(joined);
+          if (joined.contains('pm list packages')) {
+            return ProcessResult(0, 0, 'package:com.android.chrome\n', '');
+          }
+          return ProcessResult(0, 0, 'Starting: Intent\n', '');
+        },
+      );
+      final resNoApp = await noAppSvc.openTargetInNativeApp(
+        adbExe: 'adb',
+        serial: 'emulator-5554',
+        targetAppOrUrl: 'https://www.facebook.com/SomePage',
+      );
+      expect(resNoApp.opened, isTrue);
+      expect(noAppCmds.any((c) => c.contains('am start -a android.intent.action.VIEW -d https://www.facebook.com/SomePage')), isTrue);
+
+      // 6. Chặn lệnh AI gọi am start trần cho link Facebook/TikTok nhưng bỏ qua Chrome chủ đích hoặc báo điện tử
+      expect(
+        SmartAutoClickerService.extractSocialViewUrlFromAdbCommand(
+          'shell am start -a android.intent.action.VIEW -d "https://www.facebook.com/VnExpress.net"',
+        ),
+        'https://www.facebook.com/VnExpress.net',
+      );
+      expect(
+        SmartAutoClickerService.extractSocialViewUrlFromAdbCommand(
+          'shell am start -a android.intent.action.VIEW -d https://www.facebook.com/VnExpress.net -p com.android.chrome',
+        ),
+        isNull,
+      );
+      expect(
+        SmartAutoClickerService.extractSocialViewUrlFromAdbCommand(
+          'shell am start -a android.intent.action.VIEW -d https://vnexpress.net',
+        ),
+        isNull,
+      );
+    });
   });
 }

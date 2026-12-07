@@ -1719,10 +1719,29 @@ class SmartAutoClickerService {
     return dismissedCount;
   }
 
-  /// Chuẩn hóa đường dẫn mục tiêu trước khi mở trên Android (vd: `www.youtube.com` -> `https://www.youtube.com/shorts`).
+  /// Chuẩn hóa đường dẫn mục tiêu trước khi mở trên Android (vd: `www.youtube.com` -> `https://www.youtube.com/shorts`, `facebook.com/page` -> `https://facebook.com/page`).
   static String normalizeTargetUrlForPlatform(String? rawTargetUrl, SocialPlatformSpec spec) {
     final rawCleanUrl = rawTargetUrl?.trim() ?? '';
-    String cleanUrl = rawCleanUrl.toLowerCase().startsWith('www.') ? 'https://$rawCleanUrl' : rawCleanUrl;
+    if (rawCleanUrl.isEmpty) return '';
+    final lower = rawCleanUrl.toLowerCase();
+    String cleanUrl = rawCleanUrl;
+    if (!lower.startsWith('http://') &&
+        !lower.startsWith('https://') &&
+        !lower.startsWith('fb://') &&
+        (lower.startsWith('www.') ||
+            lower.startsWith('m.facebook.com') ||
+            lower.startsWith('facebook.com') ||
+            lower.startsWith('fb.com') ||
+            lower.startsWith('fb.watch') ||
+            lower.startsWith('tiktok.com') ||
+            lower.startsWith('vm.tiktok.com') ||
+            lower.startsWith('vt.tiktok.com') ||
+            lower.startsWith('youtube.com') ||
+            lower.startsWith('m.youtube.com') ||
+            lower.startsWith('youtu.be') ||
+            lower.startsWith('instagram.com'))) {
+      cleanUrl = 'https://$rawCleanUrl';
+    }
     if (spec.id == 'youtube' && cleanUrl.isNotEmpty) {
       final uri = Uri.tryParse(cleanUrl);
       final pathClean = (uri?.path ?? '').replaceAll('/', '').trim();
@@ -1732,6 +1751,318 @@ class SmartAutoClickerService {
       }
     }
     return cleanUrl;
+  }
+
+  /// Xác định nền tảng MXH từ URL (vd: `facebook.com`, `fb.watch`, `tiktok.com`, `youtube.com`, `instagram.com`).
+  static SocialPlatformSpec? resolvePlatformSpecFromUrl(
+    String rawUrl, {
+    SocialPlatformSpec? fallbackSpec,
+  }) {
+    final lower = rawUrl.trim().toLowerCase();
+    if (lower.startsWith('fb://') ||
+        lower.contains('facebook.com') ||
+        lower.contains('fb.com') ||
+        lower.contains('fb.watch')) {
+      return SocialPlatformSpec.facebook;
+    }
+    if (lower.contains('tiktok.com')) {
+      return SocialPlatformSpec.tiktok;
+    }
+    if (lower.contains('youtube.com') || lower.contains('youtu.be')) {
+      return SocialPlatformSpec.youtube;
+    }
+    if (lower.contains('instagram.com')) {
+      return SocialPlatformSpec.instagram;
+    }
+    if (fallbackSpec != null && fallbackSpec.candidatePackages.isNotEmpty) {
+      return fallbackSpec;
+    }
+    return null;
+  }
+
+  /// Chuyển URL trang / bài viết / reel / nhóm Facebook sang deep link native (`fb://...`) để mở thẳng trong app `com.facebook.katana` thay vì bị rơi sang Chrome.
+  static String buildFacebookDeepLinkUri(String url) {
+    final trimmed = url.trim();
+    if (trimmed.isEmpty) return 'fb://feed';
+    if (trimmed.toLowerCase().startsWith('fb://')) return trimmed;
+    final uri = Uri.tryParse(trimmed);
+    final pathClean = (uri?.path ?? '').replaceAll('/', '').trim();
+    final hasQuery = (uri?.query ?? '').trim().isNotEmpty;
+    if (pathClean.isEmpty && !hasQuery) {
+      return 'fb://feed';
+    }
+    return 'fb://facewebmodal/f?href=${Uri.encodeComponent(trimmed)}';
+  }
+
+  /// Kiểm tra kết quả `adb shell am start` hoặc `monkey` có thực sự khởi chạy được Activity đích hay không.
+  static bool isAdbActivityLaunchSuccess(ProcessResult res) {
+    if (res.exitCode != 0) return false;
+    final combined = '${res.stdout}\n${res.stderr}'.toLowerCase();
+    if (combined.contains('error:') ||
+        combined.contains('unable to resolve') ||
+        combined.contains('activitynotfoundexception') ||
+        combined.contains('no activities found') ||
+        combined.contains('bad component name') ||
+        combined.contains('monkey aborted') ||
+        combined.contains('no matching packages')) {
+      return false;
+    }
+    return true;
+  }
+
+  /// Dựng chuỗi lệnh ADB ưu tiên mở URL trực tiếp trong ứng dụng MXH đã cài trên Android/LDPlayer (dùng `-p <package>` và `fb://facewebmodal` cho Facebook, tránh bị đẩy sang Chrome).
+  static List<List<String>> buildNativeAndroidLaunchCommands({
+    required String serial,
+    required String targetAppOrUrl,
+    SocialPlatformSpec? platformSpec,
+    String? installedPackage,
+    bool packageListKnown = false,
+  }) {
+    final trimmed = targetAppOrUrl.trim();
+    if (trimmed.isEmpty) return const [];
+
+    final isUrl = trimmed.toLowerCase().startsWith('http://') ||
+        trimmed.toLowerCase().startsWith('https://') ||
+        trimmed.toLowerCase().startsWith('fb://') ||
+        trimmed.toLowerCase().startsWith('www.');
+
+    if (!isUrl) {
+      return [
+        ['-s', serial, 'shell', 'monkey', '-p', trimmed, '-c', 'android.intent.category.LAUNCHER', '1'],
+      ];
+    }
+
+    final resolvedSpec = resolvePlatformSpecFromUrl(trimmed, fallbackSpec: platformSpec);
+    final cleanUrl = resolvedSpec != null
+        ? normalizeTargetUrlForPlatform(trimmed, resolvedSpec)
+        : (trimmed.toLowerCase().startsWith('www.') ? 'https://$trimmed' : trimmed);
+
+    String? targetPkg = (installedPackage != null && installedPackage.trim().isNotEmpty)
+        ? installedPackage.trim()
+        : null;
+    if (targetPkg == null && !packageListKnown && resolvedSpec != null && resolvedSpec.candidatePackages.isNotEmpty) {
+      targetPkg = resolvedSpec.candidatePackages.first;
+    }
+
+    if (targetPkg != null && targetPkg.isNotEmpty) {
+      final commands = <List<String>>[];
+      if (targetPkg == 'com.facebook.katana') {
+        final fbDeepLink = buildFacebookDeepLinkUri(cleanUrl);
+        commands.add([
+          '-s',
+          serial,
+          'shell',
+          'am',
+          'start',
+          '-a',
+          'android.intent.action.VIEW',
+          '-d',
+          shellQuote(fbDeepLink),
+          '-p',
+          targetPkg,
+        ]);
+        if (fbDeepLink != cleanUrl) {
+          commands.add([
+            '-s',
+            serial,
+            'shell',
+            'am',
+            'start',
+            '-a',
+            'android.intent.action.VIEW',
+            '-d',
+            shellQuote(cleanUrl),
+            '-p',
+            targetPkg,
+          ]);
+        }
+      } else if (targetPkg == 'com.facebook.lite') {
+        commands.add([
+          '-s',
+          serial,
+          'shell',
+          'am',
+          'start',
+          '-a',
+          'android.intent.action.VIEW',
+          '-d',
+          shellQuote(cleanUrl),
+          '-p',
+          targetPkg,
+        ]);
+        final fbDeepLink = buildFacebookDeepLinkUri(cleanUrl);
+        if (fbDeepLink != cleanUrl) {
+          commands.add([
+            '-s',
+            serial,
+            'shell',
+            'am',
+            'start',
+            '-a',
+            'android.intent.action.VIEW',
+            '-d',
+            shellQuote(fbDeepLink),
+            '-p',
+            targetPkg,
+          ]);
+        }
+      } else {
+        commands.add([
+          '-s',
+          serial,
+          'shell',
+          'am',
+          'start',
+          '-a',
+          'android.intent.action.VIEW',
+          '-d',
+          shellQuote(cleanUrl),
+          '-p',
+          targetPkg,
+        ]);
+      }
+
+      // Dự phòng nếu app từ chối deep link: vẫn mở thẳng ứng dụng MXH thay vì rơi sang Chrome
+      commands.add([
+        '-s',
+        serial,
+        'shell',
+        'monkey',
+        '-p',
+        targetPkg,
+        '-c',
+        'android.intent.category.LAUNCHER',
+        '1',
+      ]);
+      return commands;
+    }
+
+    // URL không thuộc MXH hoặc thiết bị thật sự chưa cài app MXH -> mới mở bằng trình duyệt mặc định
+    return [
+      [
+        '-s',
+        serial,
+        'shell',
+        'am',
+        'start',
+        '-a',
+        'android.intent.action.VIEW',
+        '-d',
+        shellQuote(cleanUrl),
+      ],
+    ];
+  }
+
+  /// Trích URL MXH từ lệnh `adb shell am start -a android.intent.action.VIEW -d <url>` nếu lệnh không cố tình ép mở Chrome.
+  static String? extractSocialViewUrlFromAdbCommand(String adbCmd) {
+    final trimmed = adbCmd.trim();
+    if (trimmed.isEmpty) return null;
+    final lower = trimmed.toLowerCase();
+    if (!lower.contains('am start') || !lower.contains('android.intent.action.view')) {
+      return null;
+    }
+    // Không can thiệp nếu lệnh chủ đích mở Chrome / trình duyệt
+    if (lower.contains('com.android.chrome') ||
+        lower.contains('org.mozilla.firefox') ||
+        lower.contains('com.microsoft.emmx')) {
+      return null;
+    }
+    final match = RegExp(r'''-d\s+(?:'([^']+)'|"([^"]+)"|(\S+))''').firstMatch(trimmed);
+    if (match == null) return null;
+    final rawUrl = (match.group(1) ?? match.group(2) ?? match.group(3) ?? '').trim();
+    if (rawUrl.isEmpty) return null;
+    if (resolvePlatformSpecFromUrl(rawUrl) == null) return null;
+    return rawUrl;
+  }
+
+  /// Mở URL hoặc ứng dụng mục tiêu ưu tiên bằng ứng dụng MXH đã cài sẵn trên thiết bị Android/LDPlayer (tránh rơi sang Chrome).
+  Future<({bool opened, String? resolvedPackage, String output})> openTargetInNativeApp({
+    required String adbExe,
+    required String serial,
+    required String targetAppOrUrl,
+    SocialPlatformSpec? platformSpec,
+    void Function(String status)? onStatus,
+  }) async {
+    final trimmed = targetAppOrUrl.trim();
+    if (trimmed.isEmpty) {
+      return (opened: false, resolvedPackage: null, output: '');
+    }
+
+    final resolvedSpec = resolvePlatformSpecFromUrl(trimmed, fallbackSpec: platformSpec);
+    String? installedPkg;
+    bool packageListKnown = false;
+
+    if (resolvedSpec != null && resolvedSpec.candidatePackages.isNotEmpty) {
+      try {
+        final pmRes = await _runCommand(adbExe, ['-s', serial, 'shell', 'pm', 'list', 'packages']);
+        if (pmRes.exitCode == 0) {
+          final installed = pmRes.stdout
+              .toString()
+              .split(RegExp(r'\r?\n'))
+              .map((line) => line.replaceFirst('package:', '').trim())
+              .where((s) => s.isNotEmpty)
+              .toSet();
+          if (installed.isNotEmpty) {
+            packageListKnown = true;
+            for (final candidate in resolvedSpec.candidatePackages) {
+              if (installed.contains(candidate)) {
+                installedPkg = candidate;
+                break;
+              }
+            }
+          }
+        }
+      } catch (_) {}
+    }
+
+    if (packageListKnown && installedPkg == null && resolvedSpec != null) {
+      onStatus?.call(
+        'Chưa thấy ứng dụng ${resolvedSpec.displayName} cài trên $serial — tạm mở liên kết bằng trình duyệt mặc định...',
+      );
+    }
+
+    final commands = buildNativeAndroidLaunchCommands(
+      serial: serial,
+      targetAppOrUrl: trimmed,
+      platformSpec: resolvedSpec,
+      installedPackage: installedPkg,
+      packageListKnown: packageListKnown,
+    );
+
+    String lastOutput = '';
+    for (final args in commands) {
+      try {
+        final res = await _runCommand(adbExe, args);
+        lastOutput = '${res.stdout}\n${res.stderr}'.trim();
+        if (isAdbActivityLaunchSuccess(res)) {
+          final usedPkg = installedPkg ??
+              (args.contains('-p') && args.indexOf('-p') + 1 < args.length
+                  ? args[args.indexOf('-p') + 1]
+                  : null);
+          return (opened: true, resolvedPackage: usedPkg, output: lastOutput);
+        }
+      } catch (e) {
+        lastOutput = e.toString();
+      }
+    }
+    return (opened: false, resolvedPackage: installedPkg, output: lastOutput);
+  }
+
+  /// Tiện ích tĩnh dùng chung cho ScheduleProvider / Socks5ProxyService / NativeAiService để mở URL thẳng bằng app MXH.
+  static Future<({bool opened, String? resolvedPackage, String output})> openUrlInNativeAppStatic({
+    required String adbExe,
+    required String serial,
+    required String targetAppOrUrl,
+    SocialPlatformSpec? platformSpec,
+    void Function(String status)? onStatus,
+  }) {
+    return SmartAutoClickerService().openTargetInNativeApp(
+      adbExe: adbExe,
+      serial: serial,
+      targetAppOrUrl: targetAppOrUrl,
+      platformSpec: platformSpec,
+      onStatus: onStatus,
+    );
   }
 
   /// Bắn custom Android Broadcast để kích hoạt sự kiện `OnBroadcastReceived` bên trong kịch bản Smart-AutoClicker.
@@ -2185,21 +2516,17 @@ class SmartAutoClickerService {
       final resolvedType = startStatus.activeScenarioType ?? scenarioType;
 
       // CHỐT BẮT BUỘC: Chỉ đến đây khi Smart-AutoClicker ĐÃ ĐƯỢC XÁC NHẬN đang bật & chạy nhận diện!
-      // Lúc này mới mở ứng dụng / đường dẫn mục tiêu nối tiếp và tự tắt popup nếu xuất hiện.
+      // Lúc này mới mở ứng dụng / đường dẫn mục tiêu nối tiếp bằng ứng dụng MXH native (không đẩy sang Chrome) và tự tắt popup nếu xuất hiện.
       final cleanUrl = normalizeTargetUrlForPlatform(targetUrl, spec);
       if (cleanUrl.isNotEmpty && !isCancelled()) {
-        onStatus?.call('$displayAppName đã xác nhận đang chạy — mở nối tiếp ${spec.displayName} ($cleanUrl)...');
-        await _runCommand(adbExe, [
-          '-s',
-          serial,
-          'shell',
-          'am',
-          'start',
-          '-a',
-          'android.intent.action.VIEW',
-          '-d',
-          shellQuote(cleanUrl),
-        ]);
+        onStatus?.call('$displayAppName đã xác nhận đang chạy — mở nối tiếp ứng dụng ${spec.displayName} ($cleanUrl)...');
+        await openTargetInNativeApp(
+          adbExe: adbExe,
+          serial: serial,
+          targetAppOrUrl: cleanUrl,
+          platformSpec: spec,
+          onStatus: onStatus,
+        );
         await Future.delayed(
           fastVerifyMode ? const Duration(milliseconds: 20) : Duration(seconds: spec.id == 'tiktok' ? 4 : 3),
         );
@@ -2990,32 +3317,14 @@ class SmartAutoClickerService {
 
       // CHỐT BẮT BUỘC: Chỉ mở ứng dụng / URL nối tiếp SAU KHI Smart-AutoClicker đã xác nhận đang chạy nhận diện!
       if (effectiveTarget.isNotEmpty) {
-        onStatus?.call('$displayAppName đã xác nhận đang chạy — mở nối tiếp $effectiveTarget trên $serial...');
-        if (effectiveTarget.startsWith('http://') || effectiveTarget.startsWith('https://')) {
-          await _runCommand(adbExe, [
-            '-s',
-            serial,
-            'shell',
-            'am',
-            'start',
-            '-a',
-            'android.intent.action.VIEW',
-            '-d',
-            shellQuote(effectiveTarget),
-          ]);
-        } else {
-          await _runCommand(adbExe, [
-            '-s',
-            serial,
-            'shell',
-            'monkey',
-            '-p',
-            effectiveTarget,
-            '-c',
-            'android.intent.category.LAUNCHER',
-            '1',
-          ]);
-        }
+        onStatus?.call('$displayAppName đã xác nhận đang chạy — mở nối tiếp ứng dụng ${spec.displayName} ($effectiveTarget) trên $serial...');
+        await openTargetInNativeApp(
+          adbExe: adbExe,
+          serial: serial,
+          targetAppOrUrl: effectiveTarget,
+          platformSpec: spec,
+          onStatus: onStatus,
+        );
         await Future.delayed(
           verifyPollDelay < const Duration(milliseconds: 100)
               ? const Duration(milliseconds: 20)

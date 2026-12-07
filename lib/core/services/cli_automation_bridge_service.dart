@@ -968,14 +968,46 @@ def fast_action(ips, platform="facebook", action="like", url=None, comment=None)
         except Exception:
             pass
             
-        # Mở link nếu có
+        # Mở link ưu tiên bằng ứng dụng MXH đã cài (dùng -p <pkg> và fb://facewebmodal cho Facebook để không rơi sang Chrome)
         if url:
+            from urllib.parse import quote as _url_quote
+            pm_out = ""
+            try:
+                pm_out = subprocess.run([sdk_adb, "-s", serial, "shell", "pm", "list", "packages"], stdout=subprocess.PIPE, text=True, check=False).stdout or ""
+            except Exception:
+                pm_out = ""
+            installed_pkgs = {line.replace("package:", "").strip() for line in pm_out.splitlines() if line.strip().startswith("package:")}
+
+            def _try_am_start(cmd_args):
+                r = subprocess.run(cmd_args, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=False)
+                out_low = ((r.stdout or "") + "\n" + (r.stderr or "")).lower()
+                return r.returncode == 0 and "error:" not in out_low and "unable to resolve" not in out_low and "bad component name" not in out_low
+
+            opened = False
             if platform == "facebook":
-                subprocess.run([sdk_adb, "-s", serial, "shell", "am", "start", "-a", "android.intent.action.VIEW", "-d", url, "com.facebook.katana"], check=False)
+                fb_pkg = "com.facebook.katana" if ("com.facebook.katana" in installed_pkgs or not installed_pkgs) else ("com.facebook.lite" if "com.facebook.lite" in installed_pkgs else None)
+                fb_deep = url if url.lower().startswith("fb://") else f"fb://facewebmodal/f?href={_url_quote(url, safe='')}"
+                if fb_pkg == "com.facebook.katana":
+                    opened = _try_am_start([sdk_adb, "-s", serial, "shell", "am", "start", "-a", "android.intent.action.VIEW", "-d", f"'{fb_deep}'", "-p", fb_pkg])
+                    if not opened:
+                        opened = _try_am_start([sdk_adb, "-s", serial, "shell", "am", "start", "-a", "android.intent.action.VIEW", "-d", f"'{url}'", "-p", fb_pkg])
+                    if not opened:
+                        subprocess.run([sdk_adb, "-s", serial, "shell", "monkey", "-p", fb_pkg, "-c", "android.intent.category.LAUNCHER", "1"], check=False)
+                        opened = True
+                elif fb_pkg == "com.facebook.lite":
+                    opened = _try_am_start([sdk_adb, "-s", serial, "shell", "am", "start", "-a", "android.intent.action.VIEW", "-d", f"'{url}'", "-p", fb_pkg])
+                    if not opened:
+                        subprocess.run([sdk_adb, "-s", serial, "shell", "monkey", "-p", fb_pkg, "-c", "android.intent.category.LAUNCHER", "1"], check=False)
+                        opened = True
             elif platform == "tiktok":
-                subprocess.run([sdk_adb, "-s", serial, "shell", "am", "start", "-a", "android.intent.action.VIEW", "-d", url, "com.zhiliaoapp.musically"], check=False)
-            else:
-                subprocess.run([sdk_adb, "-s", serial, "shell", "am", "start", "-a", "android.intent.action.VIEW", "-d", url], check=False)
+                tt_pkg = "com.zhiliaoapp.musically" if ("com.zhiliaoapp.musically" in installed_pkgs or not installed_pkgs) else ("com.ss.android.ugc.trill" if "com.ss.android.ugc.trill" in installed_pkgs else None)
+                if tt_pkg:
+                    opened = _try_am_start([sdk_adb, "-s", serial, "shell", "am", "start", "-a", "android.intent.action.VIEW", "-d", f"'{url}'", "-p", tt_pkg])
+                    if not opened:
+                        subprocess.run([sdk_adb, "-s", serial, "shell", "monkey", "-p", tt_pkg, "-c", "android.intent.category.LAUNCHER", "1"], check=False)
+                        opened = True
+            if not opened:
+                subprocess.run([sdk_adb, "-s", serial, "shell", "am", "start", "-a", "android.intent.action.VIEW", "-d", f"'{url}'"], check=False)
             time.sleep(2)
             
             # Xử lý pop-up nếu có
@@ -1471,7 +1503,7 @@ if __name__ == "__main__":
         buffer.writeln('  BẮT BUỘC PHẢI THỰC THI TÁC VỤ CHO TOÀN BỘ ${scopeIps.length} NHÂN VẬT, TUYỆT ĐỐI KHÔNG ĐƯỢC CHỈ CHẠY 1 NGƯỜI.');
         buffer.writeln('  + Nếu người dùng yêu cầu tương tác (like, thả tim, bình luận, đăng bài, xem livestream) trên app Android:');
         buffer.writeln('    1) Đảm bảo thiết bị đang mở (nếu chưa có ADB serial sẵn thì chạy `$helperPath open-device --ip <IP>`).');
-        buffer.writeln('    2) Mở URL trên thiết bị bằng `adb -s <SERIAL> shell am start -a android.intent.action.VIEW -d "<URL>" ...`, chờ app tải xong.');
+        buffer.writeln('    2) Mở URL trực tiếp trong ứng dụng MXH native trên thiết bị (KHÔNG mở bằng Chrome): với Facebook dùng `adb -s <SERIAL> shell am start -a android.intent.action.VIEW -d \'fb://facewebmodal/f?href=<URL_ENCODED>\' -p com.facebook.katana`, với TikTok/YouTube/Instagram luôn gắn `-p <package>` tương ứng rồi chờ app tải xong.');
         buffer.writeln('    3) Dùng `$helperPath ui-dump --serial <SERIAL>` (và `adb-screenshot` nếu cần) để đọc chính xác nút thật, bấm bằng `$helperPath adb-tap`, nhập chữ bằng `$helperPath adb-type`.');
         buffer.writeln('    4) Gọi lại `$helperPath ui-dump --serial <SERIAL>` sau khi thao tác để KIỂM CHỨNG 100% nút đã đổi trạng thái hoặc bình luận đã xuất hiện công khai rồi mới kết thúc.');
         buffer.writeln('  + Nếu người dùng chỉ muốn mở máy ảo thiết bị:');

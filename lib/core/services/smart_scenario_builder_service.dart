@@ -3133,6 +3133,8 @@ Yêu cầu:
                 'android.intent.action.VIEW',
                 '-d',
                 'https://www.youtube.com/shorts',
+                '-p',
+                'com.google.android.youtube',
               ]);
             }
             await Future.delayed(const Duration(seconds: 4));

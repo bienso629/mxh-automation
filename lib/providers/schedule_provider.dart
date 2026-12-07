@@ -484,7 +484,7 @@ class ScheduleProvider extends ChangeNotifier {
           buf.writeln('2. Lướt bảng tin và tương tác đủ $itemCount bài/video ($strategyDirective).');
         } else if (isChannelMode) {
           final targetDesc = targets.isNotEmpty ? targets.join(', ') : task.targetUrl;
-          buf.writeln('1. Truy cập kênh / trang cá nhân / tài khoản mục tiêu `$targetDesc` trên `$serialHint` (nếu là link `https://...` thì mở bằng `am start -a android.intent.action.VIEW -d "<url>"`, nếu chỉ là tên kênh hoặc `@handle` thì mở ứng dụng $platform, bấm kính lúp tìm kiếm và vào đúng trang kênh/tài khoản đó). Chạy `$toolCmd ui-dump --serial $serialHint` xác nhận đã vào đúng trang kênh và không bị yêu cầu đăng nhập.');
+          buf.writeln('1. Truy cập kênh / trang cá nhân / tài khoản mục tiêu `$targetDesc` trên `$serialHint` (QUAN TRỌNG: TUYỆT ĐỐI mở trong ứng dụng $platform native, KHÔNG mở bằng Chrome; với Facebook dùng `am start -a android.intent.action.VIEW -d "fb://facewebmodal/f?href=<url_encoded>" -p com.facebook.katana` hoặc `-p com.facebook.lite`, với TikTok/YouTube/Instagram dùng `am start -a android.intent.action.VIEW -d "<url>" -p <package>`, còn nếu chỉ là tên kênh/page hoặc `@handle` thì mở app $platform rồi bấm kính lúp tìm kiếm). Chạy `$toolCmd ui-dump --serial $serialHint` xác nhận đã vào đúng trang kênh trong app $platform và không bị yêu cầu đăng nhập.');
           if (wantsSubscribe) {
             buf.writeln('2. Ngay tại trang kênh/tài khoản: kiểm tra nút Đăng ký / Subscribe / Theo dõi / Follow trong `ui-dump`. Nếu chưa theo dõi thì bấm bằng `adb-tap` và kiểm chứng nút đổi sang Đã đăng ký / Đang theo dõi.');
           }
@@ -546,7 +546,7 @@ class ScheduleProvider extends ChangeNotifier {
       switch (task.taskType) {
       case 'like':
         if (isDevice) {
-          buf.writeln('1. Kiểm tra màn hình hiện tại trên `$serialHint` bằng `$toolCmd ui-dump --serial $serialHint` (nếu app $platform chưa mở đúng link `${task.targetUrl}`, mở bằng `$adbCmd -s $serialHint shell am start -a android.intent.action.VIEW -d "${task.targetUrl}"` rồi chờ 5 giây và chạy lại `ui-dump`).');
+          buf.writeln('1. Kiểm tra màn hình hiện tại trên `$serialHint` bằng `$toolCmd ui-dump --serial $serialHint` (nếu app $platform chưa mở đúng link `${task.targetUrl}`, mở thẳng trong ứng dụng $platform bằng `-p <package>` — với Facebook dùng `fb://facewebmodal/f?href=<url_encoded>` kèm `-p com.facebook.katana`, TUYỆT ĐỐI không mở bằng Chrome — rồi chờ 5 giây và chạy lại `ui-dump`).');
           buf.writeln('2. Nếu xuất hiện hộp thoại chọn app / popup / quảng cáo che màn hình -> đọc tọa độ nút đóng/chọn app từ `ui-dump` và bấm bằng `adb-tap`. Nếu gặp màn hình đăng nhập/checkpoint -> dừng và báo FAILED ngay.');
           buf.writeln('3. Tìm đúng node nút Like / Thích / Thả tim / React trong kết quả `ui-dump` (xem `desc`, `text`, `cx`, `cy`, `selected`).');
           buf.writeln('   - Nếu nút đã ở trạng thái đã thích (`selected: true` hoặc nhãn `Đã thích`/`Bỏ thích`/`Unlike`), ghi nhận rõ bằng chứng này.');
@@ -565,7 +565,7 @@ class ScheduleProvider extends ChangeNotifier {
             ? 'BẮT BUỘC nhập CHÍNH XÁC nguyên văn nội dung bình luận: "$commentText"'
             : 'Tự viết 1 bình luận ngắn gọn, tự nhiên bằng tiếng Việt phù hợp với nội dung bài viết/video và tính cách nhân vật ${persona.name} (${persona.age} tuổi, ${persona.gender})';
         if (isDevice) {
-          buf.writeln('1. Kiểm tra màn hình hiện tại trên `$serialHint` bằng `$toolCmd ui-dump --serial $serialHint` (nếu app $platform chưa mở đúng link `${task.targetUrl}`, mở lại bằng `$adbCmd -s $serialHint shell am start -a android.intent.action.VIEW -d "${task.targetUrl}"`, chờ 5 giây rồi chạy `ui-dump`).');
+          buf.writeln('1. Kiểm tra màn hình hiện tại trên `$serialHint` bằng `$toolCmd ui-dump --serial $serialHint` (nếu app $platform chưa mở đúng link `${task.targetUrl}`, mở lại thẳng trong ứng dụng $platform bằng `-p <package>` — với Facebook dùng `fb://facewebmodal/f?href=<url_encoded>` kèm `-p com.facebook.katana`, TUYỆT ĐỐI không mở bằng Chrome — chờ 5 giây rồi chạy `ui-dump`).');
           buf.writeln('2. Xử lý popup nếu có. Nếu gặp màn hình đăng nhập/checkpoint -> báo FAILED ngay.');
           buf.writeln('3. Tìm đúng node nút Bình luận / Comment trong `ui-dump` và bấm đúng tọa độ `(cx, cy)` bằng `$toolCmd adb-tap --serial $serialHint --x <cx> --y <cy>`. Chờ 2-3 giây rồi chạy `ui-dump` để thấy khung bình luận mở ra.');
           buf.writeln('4. Tìm node ô nhập bình luận (`editable: true` / `EditText` / `Viết bình luận` / `Write a comment`), bấm vào tọa độ `(cx, cy)` của nó rồi nhập chữ bằng `$toolCmd adb-type --serial $serialHint --text "..."` ($commentDirective).');
@@ -1205,30 +1205,15 @@ class ScheduleProvider extends ChangeNotifier {
         .map((s) => s.trim())
         .firstWhere((s) => s.isNotEmpty, orElse: () => '');
     if (firstLine.isEmpty) return;
-    if (!firstLine.startsWith('http://') && !firstLine.startsWith('https://')) {
+    final lower = firstLine.toLowerCase();
+    if (!lower.startsWith('http://') && !lower.startsWith('https://') && !lower.startsWith('fb://')) {
       return;
     }
-    final lower = firstLine.toLowerCase();
-    final List<String> args = ['-s', serial, 'shell', 'am', 'start', '-a', 'android.intent.action.VIEW', '-d', firstLine];
-    String? targetPkg;
-    if (lower.contains('facebook.com') || lower.contains('fb.watch') || lower.contains('fb.com')) {
-      targetPkg = 'com.facebook.katana';
-    } else if (lower.contains('tiktok.com')) {
-      targetPkg = 'com.zhiliaoapp.musically';
-    } else if (lower.contains('youtube.com') || lower.contains('youtu.be')) {
-      targetPkg = 'com.google.android.youtube';
-    } else if (lower.contains('instagram.com')) {
-      targetPkg = 'com.instagram.android';
-    }
-
-    if (targetPkg != null) {
-      final res = await Process.run(adbExe, [...args, targetPkg]).timeout(const Duration(seconds: 8));
-      if (res.exitCode != 0 || res.stderr.toString().toLowerCase().contains('error')) {
-        await Process.run(adbExe, args).timeout(const Duration(seconds: 8));
-      }
-    } else {
-      await Process.run(adbExe, args).timeout(const Duration(seconds: 8));
-    }
+    await SmartAutoClickerService.openUrlInNativeAppStatic(
+      adbExe: adbExe,
+      serial: serial,
+      targetAppOrUrl: firstLine,
+    ).timeout(const Duration(seconds: 12), onTimeout: () => (opened: false, resolvedPackage: null, output: 'timeout'));
   }
 
   Future<AiTaskExecutionResult> _defaultAiTaskRunner({
