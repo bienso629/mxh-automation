@@ -4,6 +4,7 @@ import 'dart:io';
 import 'package:path/path.dart' as p;
 import '../../models/clicker_knowledge_model.dart';
 import 'adb_manager_service.dart';
+import 'app_update_service.dart';
 import 'database_service.dart';
 import 'local_config_service.dart';
 import 'smart_live_comment_service.dart';
@@ -235,15 +236,18 @@ class SmartAutoClickerService {
   final AdbManagerService _adbManager;
   final LocalConfigService _configService;
   final AdbCommandRunner _runCommand;
+  final Future<File> Function({void Function(String status)? onStatus})? _apkDownloader;
   int _reqSeq = 0;
 
   SmartAutoClickerService({
     AdbManagerService? adbManager,
     LocalConfigService? configService,
     AdbCommandRunner? commandRunner,
+    Future<File> Function({void Function(String status)? onStatus})? apkDownloader,
   })  : _adbManager = adbManager ?? AdbManagerService(),
         _configService = configService ?? LocalConfigService(),
-        _runCommand = commandRunner ?? _defaultCommandRunner;
+        _runCommand = commandRunner ?? _defaultCommandRunner,
+        _apkDownloader = apkDownloader;
 
   static Future<ProcessResult> _defaultCommandRunner(String executable, List<String> arguments) {
     return Process.run(executable, arguments, runInShell: false);
@@ -315,7 +319,23 @@ class SmartAutoClickerService {
       p.normalize(p.join(p.dirname(Platform.resolvedExecutable), '..', '..')),
     };
 
+    final home = Platform.environment['USERPROFILE'] ?? Platform.environment['HOME'] ?? '';
+    if (home.isNotEmpty) {
+      final cacheApkDir = Directory(p.join(home, '.agent_mxh_auto', 'apk'));
+      candidates.add(p.join(cacheApkDir.path, 'nguoi-dan-duong-universal.apk'));
+      if (cacheApkDir.existsSync()) {
+        try {
+          for (final ent in cacheApkDir.listSync()) {
+            if (ent is File && ent.path.toLowerCase().endsWith('.apk')) {
+              candidates.add(ent.path);
+            }
+          }
+        } catch (_) {}
+      }
+    }
+
     const relPaths = [
+      'assets/apk/nguoi-dan-duong-universal.apk',
       'assets/apk/smartautoclicker-fDroid-universal.apk',
       'Smart-AutoClicker/smartautoclicker/build/outputs/apk/fDroid/release/smartautoclicker-fDroid-universal-release.apk',
       'Smart-AutoClicker/smartautoclicker/build/outputs/apk/fDroid/release/smartautoclicker-fDroid-universal-release-unsigned.apk',
@@ -334,6 +354,32 @@ class SmartAutoClickerService {
       }
     }
     return null;
+  }
+
+  /// Tìm APK Người dẫn đường trên máy; nếu chưa có thì tự động tải từ Google Drive phát hành về bộ nhớ đệm.
+  Future<String?> resolveOrDownloadApkPath({
+    String? explicitPath,
+    void Function(String status)? onStatus,
+    bool allowAutoDownload = true,
+  }) async {
+    final existing = await resolveApkPath(explicitPath: explicitPath);
+    if (existing != null) return existing;
+    if (!allowAutoDownload) return null;
+
+    onStatus?.call('Chưa có APK $displayAppName trên máy — đang tự tải từ Google Drive...');
+    final downloader = _apkDownloader;
+    final File downloadedFile;
+    if (downloader != null) {
+      downloadedFile = await downloader(onStatus: onStatus);
+    } else {
+      downloadedFile = await AppUpdateService().downloadNguoiDanDuongApk(
+        onProgress: (prog) {
+          final pct = prog.fraction != null ? ' ${(prog.fraction! * 100).round()}%' : '';
+          onStatus?.call('Đang tải APK $displayAppName từ Google Drive$pct (${prog.formattedSize})...');
+        },
+      );
+    }
+    return downloadedFile.existsSync() ? downloadedFile.path : null;
   }
 
   /// Tìm tệp kịch bản mẫu Smart mặc định (`assets/clicker_scenarios/fb_smart_like.zip`) nếu có trên máy.
@@ -525,8 +571,16 @@ class SmartAutoClickerService {
           return existingPkg;
         }
 
-        // Nếu trên máy có bản APK mới hơn -> tự nâng cấp gọn gàng mà vẫn giữ nguyên kịch bản
-        final newerApk = await resolveApkPath(explicitPath: apkPathOverride);
+        // Nếu trên máy có bản APK mới hơn (hoặc tải được từ Google Drive) -> tự nâng cấp gọn gàng mà vẫn giữ nguyên kịch bản
+        String? newerApk;
+        try {
+          newerApk = await resolveOrDownloadApkPath(
+            explicitPath: apkPathOverride,
+            onStatus: onStatus,
+          );
+        } catch (_) {
+          newerApk = null;
+        }
         if (newerApk == null) {
           return existingPkg;
         }
@@ -540,15 +594,18 @@ class SmartAutoClickerService {
       }
     }
 
-    final apkPath = await resolveApkPath(explicitPath: apkPathOverride);
+    final apkPath = await resolveOrDownloadApkPath(
+      explicitPath: apkPathOverride,
+      onStatus: onStatus,
+    );
     if (apkPath == null) {
       if (existingPkg != null) {
         throw Exception(
-          'Thiết bị đã cài $existingPkg nhưng chưa có Remote Bridge và không tìm thấy tệp APK bản mới trên máy tính.',
+          'Thiết bị đã cài $existingPkg nhưng chưa có Remote Bridge và không tải được tệp APK bản mới từ Google Drive.',
         );
       }
       throw Exception(
-        'Chưa cài $displayAppName trên thiết bị $serial và không tìm thấy tệp APK (hãy build hoặc chọn đường dẫn APK fDroid).',
+        'Chưa cài $displayAppName trên thiết bị $serial và không tìm thấy hoặc không tải được tệp APK từ Google Drive.',
       );
     }
 
@@ -566,7 +623,10 @@ class SmartAutoClickerService {
       throw Exception('Cài đặt $displayAppName APK thất bại trên $serial: $installOut');
     }
 
-    final preferPkg = apkPath.toLowerCase().contains('debug') ? debugPackageName : releasePackageName;
+    final apkNameLower = p.basename(apkPath).toLowerCase();
+    final preferPkg = (apkNameLower.contains('debug') || apkNameLower.contains('nguoi-dan-duong'))
+        ? debugPackageName
+        : releasePackageName;
     final installedPkg = await detectInstalledPackage(
       adbExe: adbExe,
       serial: serial,

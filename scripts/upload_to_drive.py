@@ -79,6 +79,8 @@ def classify_artifact_slot(file_name: str) -> str | None:
         return "macos_dmg"
     if low.endswith(".zip") and ("mac" in low or "darwin" in low):
         return "macos_zip"
+    if low.endswith(".apk"):
+        return "android_clicker_apk"
     return None
 
 
@@ -371,6 +373,9 @@ def collect_release_files(dist_dir: Path, version: str) -> list[Path]:
         if not p.is_file():
             continue
         low = p.name.lower()
+        if low.endswith(".apk") and ("nguoi-dan-duong" in low or "smartautoclicker" in low):
+            selected.append(p)
+            continue
         if version.lower() in low and any(low.endswith(ext) for ext in allowed_exts):
             selected.append(p)
     manifest = dist_dir / "version.json"

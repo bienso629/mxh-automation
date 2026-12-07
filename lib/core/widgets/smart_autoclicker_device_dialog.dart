@@ -128,7 +128,6 @@ class _SmartAutoClickerDeviceDialogState extends State<_SmartAutoClickerDeviceDi
           : 'Đang kiểm tra trạng thái và quét kịch bản trên ${widget.serial}...';
     });
 
-    final apkPath = await _service.resolveApkPath();
     final report = await _service.inspectDevice(
       serial: widget.serial,
       autoInstallAndGrant: autoSetup,
@@ -136,6 +135,7 @@ class _SmartAutoClickerDeviceDialogState extends State<_SmartAutoClickerDeviceDi
         if (mounted) setState(() => _busyMessage = msg);
       },
     );
+    final apkPath = await _service.resolveApkPath();
     final knowledge = await _dbService.getClickerKnowledgeList();
     final logs = await _dbService.getClickerActivityLogs(
       limit: 100,
@@ -426,10 +426,10 @@ class _SmartAutoClickerDeviceDialogState extends State<_SmartAutoClickerDeviceDi
                     child: Text(
                       _resolvedApkPath != null
                           ? 'APK sẵn sàng: ${p.basename(_resolvedApkPath!)}'
-                          : 'Chưa tìm thấy tệp APK fDroid trên máy tính',
+                          : 'Chưa có APK cục bộ — bấm "Cài APK & Cấp quyền ADB" sẽ tự tải từ Google Drive',
                       style: TextStyle(
                         fontSize: 11,
-                        color: _resolvedApkPath != null ? AppColors.textMuted : AppColors.warning,
+                        color: _resolvedApkPath != null ? AppColors.textMuted : AppColors.accentCyan,
                       ),
                       overflow: TextOverflow.ellipsis,
                     ),

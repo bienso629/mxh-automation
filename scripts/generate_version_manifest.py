@@ -43,6 +43,8 @@ def sha256_file(path: Path) -> str:
 
 def classify_dist_asset(file_name: str, version: str) -> str | None:
     low = file_name.lower()
+    if low.endswith(".apk") and ("nguoi-dan-duong" in low or "smartautoclicker" in low):
+        return "android_clicker_apk"
     ver_low = version.lower()
     if ver_low not in low:
         return None
@@ -102,6 +104,18 @@ def main() -> int:
             "sha256": sha256_file(item),
             "sizeBytes": item.stat().st_size,
         }
+
+    # Đưa thêm APK Người dẫn đường (assets/apk/*.apk) vào manifest nếu chưa có trong dist-flutter/
+    apk_dir = app_dir / "assets" / "apk"
+    if "android_clicker_apk" not in assets and apk_dir.is_dir():
+        for apk_item in sorted(apk_dir.iterdir()):
+            if apk_item.is_file() and apk_item.name.lower().endswith(".apk"):
+                assets["android_clicker_apk"] = {
+                    "fileName": apk_item.name,
+                    "sha256": sha256_file(apk_item),
+                    "sizeBytes": apk_item.stat().st_size,
+                }
+                break
 
     notes = args.notes
     if not notes:

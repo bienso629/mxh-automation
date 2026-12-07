@@ -98,6 +98,19 @@ Get-ChildItem -Path $distDir -File | Sort-Object Name | ForEach-Object {
     }
 }
 
+$apkDir = Join-Path $appDir "assets\apk"
+if (-not $assets.Contains("android_clicker_apk") -and (Test-Path $apkDir)) {
+    $apkFile = Get-ChildItem -Path $apkDir -File -Filter "*.apk" | Sort-Object Name | Select-Object -First 1
+    if ($apkFile) {
+        $apkHash = (Get-FileHash -Path $apkFile.FullName -Algorithm SHA256).Hash.ToLower()
+        $assets["android_clicker_apk"] = [ordered]@{
+            fileName  = $apkFile.Name
+            sha256    = $apkHash
+            sizeBytes = $apkFile.Length
+        }
+    }
+}
+
 $manifest = [ordered]@{
     version        = $AppVersion
     buildNumber    = $BuildNumber

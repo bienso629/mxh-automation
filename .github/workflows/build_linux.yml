@@ -36,9 +36,13 @@ jobs:
         run: |
           flutter pub get
 
-      - name: Build & Package Debian Installer (.deb + .tar.gz + version.json)
+      - name: Build & Package Debian Installer (.deb + .tar.gz + APK + version.json)
         run: |
           rm -rf build/symbols/linux
+          mkdir -p dist-flutter
+          if [ -f assets/apk/nguoi-dan-duong-universal.apk ]; then
+            cp -f assets/apk/nguoi-dan-duong-universal.apk dist-flutter/nguoi-dan-duong-universal.apk
+          fi
           chmod +x scripts/build_linux.sh
           FORCE_REBUILD=1 ./scripts/build_linux.sh
           ls -lh dist-flutter/

@@ -139,9 +139,9 @@ class AppUpdateService extends ChangeNotifier {
 
   /// Phiên bản ứng dụng hiện tại (tự động đồng bộ từ `pubspec.yaml` qua `--dart-define` khi build release).
   static const String currentVersion =
-      String.fromEnvironment('APP_VERSION', defaultValue: '1.3.0');
+      String.fromEnvironment('APP_VERSION', defaultValue: '1.3.1');
   static const int currentBuildNumber =
-      int.fromEnvironment('APP_BUILD_NUMBER', defaultValue: 3);
+      int.fromEnvironment('APP_BUILD_NUMBER', defaultValue: 4);
 
   /// Thư mục Google Drive công khai mặc định chứa các bản phát hành của phần mềm.
   static const String defaultDriveFolderId = '1-q0TufuSBqKLPPz8vj8kfHrXSjB8_Sng';
@@ -373,7 +373,7 @@ class AppUpdateService extends ChangeNotifier {
     if (lower.endsWith('.exe')) {
       return headerBytes[0] == 0x4D && headerBytes[1] == 0x5A; // MZ
     }
-    if (lower.endsWith('.zip')) {
+    if (lower.endsWith('.zip') || lower.endsWith('.apk')) {
       return headerBytes[0] == 0x50 && headerBytes[1] == 0x4B; // PK
     }
     if (lower.endsWith('.tar.gz') || lower.endsWith('.tgz')) {
@@ -857,6 +857,166 @@ class AppUpdateService extends ChangeNotifier {
     return dir;
   }
 
+  /// Thư mục lưu bộ nhớ đệm tệp APK Người dẫn đường tải từ Google Drive (`~/.agent_mxh_auto/apk`).
+  Directory resolveApkCacheDirectory() {
+    final home = Platform.environment['USERPROFILE'] ??
+        Platform.environment['HOME'] ??
+        Directory.systemTemp.path;
+    final dir = Directory(p.join(home, '.agent_mxh_auto', 'apk'));
+    if (!dir.existsSync()) {
+      dir.createSync(recursive: true);
+    }
+    return dir;
+  }
+
+  /// Tải tệp APK Người dẫn đường mới nhất từ thư mục Google Drive phát hành (có tự kiểm tra cache + SHA-256).
+  Future<File> downloadNguoiDanDuongApk({
+    String? folderUrlOverride,
+    void Function(AppUpdateDownloadProgress progress)? onProgress,
+    Directory? targetDirectoryOverride,
+    bool forceRedownload = false,
+  }) async {
+    final settings = await loadUpdateSettings();
+    final effectiveFolderUrl = (folderUrlOverride != null && folderUrlOverride.trim().isNotEmpty)
+        ? folderUrlOverride.trim()
+        : (settings[configKeyFolderUrl]?.toString() ?? defaultDriveFolderUrl);
+    final folderId = extractGoogleDriveFolderId(effectiveFolderUrl);
+    if (folderId == null || folderId.isEmpty) {
+      throw Exception('Đường dẫn thư mục Google Drive không hợp lệ.');
+    }
+
+    onProgress?.call(const AppUpdateDownloadProgress(
+      receivedBytes: 0,
+      status: 'Đang kiểm tra tệp APK Người dẫn đường trên Google Drive...',
+    ));
+
+    final files = await listDriveFolderFiles(folderId);
+    if (files.isEmpty) {
+      throw Exception('Thư mục Google Drive hiện đang trống, chưa có tệp APK Người dẫn đường.');
+    }
+
+    String? apkFileName;
+    String? apkDownloadUrl;
+    String? expectedSha256;
+
+    // 1. Ưu tiên đọc thông tin android_clicker_apk + SHA-256 trong version.json nếu có
+    DriveFolderFileEntry? manifestEntry;
+    for (final f in files) {
+      final low = f.name.trim().toLowerCase();
+      if (low == 'version.json' || low == 'latest.json' || low == 'update.json') {
+        manifestEntry = f;
+        break;
+      }
+    }
+
+    if (manifestEntry != null) {
+      try {
+        final manifestRes = await _fetchText(Uri.parse(manifestEntry.directDownloadUrl));
+        if (manifestRes.statusCode >= 200 && manifestRes.statusCode < 300) {
+          final decoded = jsonDecode(manifestRes.body);
+          if (decoded is Map && decoded['assets'] is Map) {
+            final assetsMap = Map<String, dynamic>.from(decoded['assets'] as Map);
+            final rawApk = assetsMap['android_clicker_apk'] ?? assetsMap['clicker_apk'] ?? assetsMap['apk'];
+            String? manifestFileName;
+            String? explicitUrl;
+            String? explicitFileId;
+            if (rawApk is String && rawApk.trim().isNotEmpty) {
+              final v = rawApk.trim();
+              if (v.startsWith('http://') || v.startsWith('https://')) {
+                explicitUrl = v;
+                explicitFileId = extractGoogleDriveFileId(v);
+              } else {
+                manifestFileName = v;
+              }
+            } else if (rawApk is Map) {
+              final m = Map<String, dynamic>.from(rawApk);
+              manifestFileName = m['fileName']?.toString().trim() ?? m['file']?.toString().trim();
+              explicitUrl = m['url']?.toString().trim();
+              explicitFileId = m['fileId']?.toString().trim() ?? extractGoogleDriveFileId(explicitUrl);
+              expectedSha256 = m['sha256']?.toString().trim();
+            }
+
+            if (manifestFileName != null && manifestFileName.isNotEmpty) {
+              final matched = files
+                  .where((f) => f.name.trim().toLowerCase() == manifestFileName!.toLowerCase())
+                  .firstOrNull;
+              if (matched != null) {
+                apkFileName = matched.name;
+                apkDownloadUrl = matched.directDownloadUrl;
+              }
+            }
+            if (apkDownloadUrl == null && explicitFileId != null && explicitFileId.isNotEmpty) {
+              apkFileName = manifestFileName ?? 'nguoi-dan-duong-universal.apk';
+              apkDownloadUrl =
+                  'https://drive.usercontent.google.com/download?id=$explicitFileId&export=download&confirm=t';
+            } else if (apkDownloadUrl == null && explicitUrl != null && explicitUrl.isNotEmpty) {
+              apkFileName = manifestFileName ?? 'nguoi-dan-duong-universal.apk';
+              apkDownloadUrl = explicitUrl;
+            }
+          }
+        }
+      } catch (_) {}
+    }
+
+    // 2. Fallback: quét trực tiếp tệp .apk trong thư mục Google Drive
+    if (apkDownloadUrl == null) {
+      DriveFolderFileEntry? bestApk;
+      int bestScore = -1;
+      for (final f in files) {
+        final low = f.name.trim().toLowerCase();
+        if (!low.endsWith('.apk')) continue;
+        int score = 10;
+        if (low.contains('nguoi-dan-duong')) score += 50;
+        if (low.contains('smartautoclicker')) score += 40;
+        if (low.contains('universal')) score += 20;
+        if (score > bestScore) {
+          bestScore = score;
+          bestApk = f;
+        }
+      }
+      if (bestApk != null) {
+        apkFileName = bestApk.name;
+        apkDownloadUrl = bestApk.directDownloadUrl;
+      }
+    }
+
+    if (apkDownloadUrl == null || apkFileName == null) {
+      throw Exception('Không tìm thấy tệp APK Người dẫn đường trong thư mục Google Drive phát hành.');
+    }
+
+    final cacheDir = targetDirectoryOverride ?? resolveApkCacheDirectory();
+    if (!cacheDir.existsSync()) cacheDir.createSync(recursive: true);
+    final destFile = File(p.join(cacheDir.path, apkFileName));
+
+    // Tái sử dụng bản APK đã tải sẵn trong cache nếu còn hợp lệ & khớp SHA-256
+    if (!forceRedownload && destFile.existsSync() && destFile.lengthSync() > 1024) {
+      try {
+        final raf = destFile.openSync(mode: FileMode.read);
+        final header = raf.readSync(16);
+        raf.closeSync();
+        if (verifyDownloadedPackageMagicBytes(destFile.path, header)) {
+          final wantHash = expectedSha256?.trim().toLowerCase() ?? '';
+          if (wantHash.isEmpty) {
+            return destFile;
+          }
+          final cachedHash = (await sha256.bind(destFile.openRead()).first).toString().toLowerCase();
+          if (cachedHash == wantHash) {
+            return destFile;
+          }
+        }
+      } catch (_) {}
+    }
+
+    return _downloadFileWithDriveBypass(
+      downloadUrl: apkDownloadUrl,
+      destFile: destFile,
+      fileName: apkFileName,
+      expectedSha256: expectedSha256,
+      onProgress: onProgress,
+      trackGlobalDownloadState: false,
+    );
+  }
+
   /// Tải tệp cài đặt bản mới về ổ đĩa (tự động xử lý redirect + xác nhận quét virus Google Drive + kiểm tra chữ ký & SHA-256).
   Future<File> downloadUpdatePackage(
     AppUpdateCheckResult checkResult, {
@@ -879,18 +1039,41 @@ class AppUpdateService extends ChangeNotifier {
     final verDir = Directory(p.join(baseUpdatesDir.path, safeVer));
     if (!verDir.existsSync()) verDir.createSync(recursive: true);
     final destFile = File(p.join(verDir.path, fileName));
+
+    return _downloadFileWithDriveBypass(
+      downloadUrl: downloadUrl,
+      destFile: destFile,
+      fileName: fileName,
+      expectedSha256: checkResult.expectedSha256,
+      onProgress: onProgress,
+      trackGlobalDownloadState: true,
+    );
+  }
+
+  Future<File> _downloadFileWithDriveBypass({
+    required String downloadUrl,
+    required File destFile,
+    required String fileName,
+    String? expectedSha256,
+    void Function(AppUpdateDownloadProgress progress)? onProgress,
+    required bool trackGlobalDownloadState,
+  }) async {
     final partFile = File('${destFile.path}.part');
 
-    _isDownloading = true;
+    if (trackGlobalDownloadState) {
+      _isDownloading = true;
+    }
     void emitProgress(int received, int? total, String status) {
       final prog = AppUpdateDownloadProgress(
         receivedBytes: received,
         totalBytes: total,
         status: status,
       );
-      _downloadProgress = prog;
+      if (trackGlobalDownloadState) {
+        _downloadProgress = prog;
+        notifyListeners();
+      }
       onProgress?.call(prog);
-      notifyListeners();
     }
 
     emitProgress(0, null, 'Đang kết nối Google Drive để tải $fileName...');
@@ -946,7 +1129,7 @@ class AppUpdateService extends ChangeNotifier {
 
       if (response.statusCode < 200 || response.statusCode >= 300) {
         await response.drain<void>();
-        throw Exception('Tải tệp cập nhật thất bại (HTTP ${response.statusCode}).');
+        throw Exception('Tải tệp thất bại (HTTP ${response.statusCode}).');
       }
 
       final totalBytes = response.contentLength > 0 ? response.contentLength : null;
@@ -979,12 +1162,12 @@ class AppUpdateService extends ChangeNotifier {
           if (partFile.existsSync()) partFile.deleteSync();
         } catch (_) {}
         throw Exception(
-          'Tệp tải về không đúng định dạng gói cài đặt hợp lệ ($fileName). Có thể Google Drive giới hạn lượt tải hoặc tệp chưa bật chia sẻ công khai.',
+          'Tệp tải về không đúng định dạng hợp lệ ($fileName). Có thể Google Drive giới hạn lượt tải hoặc tệp chưa bật chia sẻ công khai.',
         );
       }
 
       // Kiểm tra mã băm SHA-256 nếu manifest có cung cấp
-      final expectedHash = checkResult.expectedSha256?.trim().toLowerCase() ?? '';
+      final expectedHash = expectedSha256?.trim().toLowerCase() ?? '';
       if (expectedHash.isNotEmpty) {
         emitProgress(received, totalBytes ?? received, 'Đang kiểm tra toàn vẹn SHA-256...');
         final actualHash = (await sha256.bind(partFile.openRead()).first).toString().toLowerCase();
@@ -1002,8 +1185,10 @@ class AppUpdateService extends ChangeNotifier {
       return destFile;
     } finally {
       client.close(force: true);
-      _isDownloading = false;
-      notifyListeners();
+      if (trackGlobalDownloadState) {
+        _isDownloading = false;
+        notifyListeners();
+      }
     }
   }
 

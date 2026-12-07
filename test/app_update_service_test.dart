@@ -364,5 +364,77 @@ void main() {
         throwsA(isA<Exception>()),
       );
     });
+
+    test('downloadNguoiDanDuongApk tải APK theo version.json, xác thực PK/SHA-256 và dùng lại cache', () async {
+      final fakeApkBytes = <int>[0x50, 0x4B, 0x03, 0x04, ...List<int>.filled(4096, 0x55)];
+      final expectedSha = sha256.convert(fakeApkBytes).toString();
+      expect(AppUpdateService.verifyDownloadedPackageMagicBytes('nguoi-dan-duong-universal.apk', fakeApkBytes), isTrue);
+
+      int downloadHits = 0;
+      final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      addTearDown(() => server.close(force: true));
+
+      server.listen((HttpRequest req) async {
+        if (req.uri.path == '/apk') {
+          downloadHits++;
+          req.response
+            ..statusCode = HttpStatus.ok
+            ..headers.contentType = ContentType('application', 'vnd.android.package-archive')
+            ..contentLength = fakeApkBytes.length
+            ..add(fakeApkBytes);
+          await req.response.close();
+          return;
+        }
+        req.response.statusCode = HttpStatus.notFound;
+        await req.response.close();
+      });
+
+      final folderHtml = '''
+      <div class="flip-entries">
+        <div class="flip-entry" id="entry-FILE_MANIFEST_APK01"><div class="flip-entry-title">version.json</div></div>
+      </div>
+      ''';
+      final manifestJson = jsonEncode({
+        'version': '1.3.1',
+        'buildNumber': 4,
+        'assets': {
+          'android_clicker_apk': {
+            'fileName': 'nguoi-dan-duong-universal.apk',
+            'url': 'http://127.0.0.1:${server.port}/apk',
+            'sha256': expectedSha,
+          },
+        },
+      });
+
+      final service = AppUpdateService.forTest(
+        textFetcherOverride: (uri) async {
+          if (uri.toString().contains('embeddedfolderview')) {
+            return (statusCode: 200, body: folderHtml, headers: <String, String>{});
+          }
+          return (statusCode: 200, body: manifestJson, headers: <String, String>{});
+        },
+      );
+
+      final cacheDir = await Directory.systemTemp.createTemp('mxh_apk_cache_test_');
+      addTearDown(() {
+        if (cacheDir.existsSync()) cacheDir.deleteSync(recursive: true);
+      });
+
+      final first = await service.downloadNguoiDanDuongApk(
+        folderUrlOverride: AppUpdateService.defaultDriveFolderUrl,
+        targetDirectoryOverride: cacheDir,
+      );
+      expect(first.existsSync(), isTrue);
+      expect(await first.length(), fakeApkBytes.length);
+      expect(downloadHits, 1);
+
+      // Gọi lần 2 -> khớp SHA-256 trong cache -> không tải lại
+      final second = await service.downloadNguoiDanDuongApk(
+        folderUrlOverride: AppUpdateService.defaultDriveFolderUrl,
+        targetDirectoryOverride: cacheDir,
+      );
+      expect(second.path, first.path);
+      expect(downloadHits, 1);
+    });
   });
 }
