@@ -87,6 +87,7 @@ Get-ChildItem -Path $distDir -File | Sort-Object Name | ForEach-Object {
     elseif ($low.EndsWith(".deb")) { $key = "linux_deb" }
     elseif ($low.EndsWith(".tar.gz") -or $low.EndsWith(".tgz")) { $key = "linux_tar" }
     elseif ($low.EndsWith(".dmg")) { $key = "macos_dmg" }
+    elseif ($low.EndsWith(".zip") -and ($low.Contains("mac") -or $low.Contains("darwin"))) { $key = "macos_zip" }
     if ($key) {
         $hash = (Get-FileHash -Path $_.FullName -Algorithm SHA256).Hash.ToLower()
         $assets[$key] = [ordered]@{

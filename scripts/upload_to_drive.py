@@ -77,6 +77,8 @@ def classify_artifact_slot(file_name: str) -> str | None:
         return "linux_tar"
     if low.endswith(".dmg"):
         return "macos_dmg"
+    if low.endswith(".zip") and ("mac" in low or "darwin" in low):
+        return "macos_zip"
     return None
 
 

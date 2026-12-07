@@ -56,6 +56,8 @@ def classify_dist_asset(file_name: str, version: str) -> str | None:
         return "linux_tar"
     if low.endswith(".dmg"):
         return "macos_dmg"
+    if low.endswith(".zip") and ("mac" in low or "darwin" in low):
+        return "macos_zip"
     return None
 
 
