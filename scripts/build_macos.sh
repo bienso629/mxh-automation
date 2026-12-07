@@ -1,5 +1,5 @@
 #!/bin/bash
-set -e
+set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
@@ -32,37 +32,53 @@ echo "========================================================"
 echo " DONG GOI BAN CAI DAT MACOS CHO DIEN VIEN MXH (v${APP_VERSION}+${APP_BUILD_NUMBER})"
 echo "========================================================"
 
-rm -rf build/symbols/macos
+rm -rf "$PROJECT_DIR/build/symbols/macos"
+mkdir -p "$PROJECT_DIR/build/symbols/macos"
+
 echo "[1/4] Chuan bi cau hinh Flutter macOS Release (Obfuscated)..."
-flutter build macos --release --config-only --obfuscate --split-debug-info=build/symbols/macos \
+flutter build macos --release --config-only --obfuscate --split-debug-info="$PROJECT_DIR/build/symbols/macos" \
   --build-name="$APP_VERSION" \
   --build-number="$APP_BUILD_NUMBER" \
   --dart-define=APP_VERSION="$APP_VERSION" \
   --dart-define=APP_BUILD_NUMBER="$APP_BUILD_NUMBER"
 
-echo "[2/4] Bien dich ung dung macOS (ban phan phoi truc tiep khong khoa App Store sandbox)..."
+echo "[2/4] Bien dich ung dung macOS (ban phan phoi truc tiep cho Google Drive)..."
+XCODE_LOG="$PROJECT_DIR/build/xcodebuild.log"
+set +e
 xcodebuild -workspace macos/Runner.xcworkspace \
   -scheme Runner \
   -configuration Release \
-  -derivedDataPath build/macos \
-  CODE_SIGN_IDENTITY="-" \
+  -derivedDataPath "$PROJECT_DIR/build/macos" \
+  CODE_SIGNING_ALLOWED=NO \
+  CODE_SIGNING_REQUIRED=NO \
+  CODE_SIGN_IDENTITY="" \
   CODE_SIGN_STYLE=Manual \
+  PROVISIONING_PROFILE="" \
   PROVISIONING_PROFILE_SPECIFIER="" \
   DEVELOPMENT_TEAM="" \
   CODE_SIGN_ENTITLEMENTS="" \
-  CODE_SIGNING_REQUIRED=NO \
-  build
+  build 2>&1 | tee "$XCODE_LOG"
+XCODE_EXIT=${PIPESTATUS[0]}
+set -e
 
-APP_PATH="build/macos/Build/Products/Release/agent_mxh_auto.app"
+if [ "$XCODE_EXIT" -ne 0 ]; then
+  echo "::error::xcodebuild that bai voi ma loi $XCODE_EXIT"
+  grep -E "error:|BUILD FAILED|fatal error|Undefined symbols|Command .* failed" "$XCODE_LOG" | tail -n 25 | while IFS= read -r line; do
+    echo "::error::$line"
+  done
+  exit "$XCODE_EXIT"
+fi
+
+APP_PATH="$PROJECT_DIR/build/macos/Build/Products/Release/agent_mxh_auto.app"
 if [ ! -d "$APP_PATH" ]; then
-  APP_PATH="$(find build/macos -maxdepth 5 -type d -name "*.app" | head -n 1)"
+  APP_PATH="$(find "$PROJECT_DIR/build/macos" -maxdepth 5 -type d -name "*.app" | head -n 1)"
 fi
 if [ -z "$APP_PATH" ] || [ ! -d "$APP_PATH" ]; then
-  echo "[LOI] Khong tim thay goi .app sau khi bien dich xcodebuild!"
+  echo "::error::Khong tim thay goi .app sau khi bien dich xcodebuild!"
   exit 1
 fi
 
-echo "[3/4] Dong goi DMG va ZIP trong dist-flutter/..."
+echo "[3/4] Ky ad-hoc va dong goi DMG + ZIP trong dist-flutter/..."
 DMG_OUT="$DIST_DIR/MXH-Tu-Dong-macOS-${APP_VERSION}.dmg"
 ZIP_OUT="$DIST_DIR/MXH-Tu-Dong-macOS-${APP_VERSION}.zip"
 rm -f "$DMG_OUT" "$ZIP_OUT"
@@ -71,7 +87,7 @@ DMG_STAGE="$PROJECT_DIR/build/macos_dmg_stage"
 rm -rf "$DMG_STAGE"
 mkdir -p "$DMG_STAGE"
 cp -R "$APP_PATH" "$DMG_STAGE/Diễn viên MXH.app"
-# Ky ad-hoc toan bo bundle sau khi copy de chay muot tren Apple Silicon (M1/M2/M3/M4)
+# Ky ad-hoc toan bo bundle (frameworks + binary) de chay muot tren Apple Silicon (M1/M2/M3/M4)
 codesign --force --deep --sign - "$DMG_STAGE/Diễn viên MXH.app"
 ln -s /Applications "$DMG_STAGE/Applications"
 
