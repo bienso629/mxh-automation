@@ -125,6 +125,8 @@ jobs:
       - name: Upload Windows Release to Google Drive (if configured)
         shell: pwsh
         env:
+          PYTHONUTF8: '1'
+          PYTHONIOENCODING: 'utf-8'
           GDRIVE_FOLDER_ID: ${{ secrets.GDRIVE_FOLDER_ID || '1-q0TufuSBqKLPPz8vj8kfHrXSjB8_Sng' }}
           GDRIVE_CLIENT_ID: ${{ secrets.GDRIVE_CLIENT_ID }}
           GDRIVE_CLIENT_SECRET: ${{ secrets.GDRIVE_CLIENT_SECRET }}
@@ -136,7 +138,9 @@ jobs:
             exit 0
           }
           python -m pip install --quiet google-api-python-client google-auth
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python scripts/upload_to_drive.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Upload Artifacts
         uses: actions/upload-artifact@v4

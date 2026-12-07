@@ -37,6 +37,12 @@ from google.oauth2.credentials import Credentials
 from googleapiclient.discovery import build
 from googleapiclient.http import MediaFileUpload, MediaIoBaseDownload
 
+# Đảm bảo console Windows (mặc định cp1252) không bị lỗi UnicodeEncodeError khi in log tiếng Việt
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+if hasattr(sys.stderr, "reconfigure"):
+    sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+
 DEFAULT_FOLDER_ID = "1-q0TufuSBqKLPPz8vj8kfHrXSjB8_Sng"
 DEFAULT_KEEP_VERSIONS = 1
 SCOPES = ["https://www.googleapis.com/auth/drive"]
@@ -229,7 +235,7 @@ def download_remote_json(service, file_id: str) -> dict | None:
         done = False
         while not done:
             _, done = downloader.next_chunk()
-        data = json.loads(buf.getvalue().decode("utf-8"))
+        data = json.loads(buf.getvalue().decode("utf-8-sig"))
         return data if isinstance(data, dict) else None
     except Exception:
         return None
@@ -244,7 +250,7 @@ def merge_remote_manifest_if_same_version(service, folder_id: str, local_manifes
     remote_data = download_remote_json(service, remote_id)
     if not remote_data:
         return
-    local_data = json.loads(local_manifest_path.read_text(encoding="utf-8"))
+    local_data = json.loads(local_manifest_path.read_text(encoding="utf-8-sig"))
     if remote_data.get("version") != local_data.get("version"):
         return
 
