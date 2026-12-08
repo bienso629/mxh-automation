@@ -32,6 +32,17 @@ class PersonaProfile {
   final String? clickerBackupPath; // Đường dẫn tệp .zip kịch bản đồng bộ riêng cho thiết bị này
   final String? clickerTargetAppOrUrl; // Package ứng dụng (vd: com.facebook.katana) hoặc URL mở trước khi chạy
   final bool clickerHideMenu; // Ẩn thanh menu nổi Smart-AutoClicker khi tự chạy
+  // Tự động trả lời bình luận (Auto-Reply Comment) theo từng profile
+  final bool autoReplyCommentEnabled; // Bật/tắt tự động trả lời comment cho nhân vật này
+  final String autoReplyMode; // 'ai' | 'template' | 'hybrid'
+  final String autoReplyPlatform; // 'auto' | 'facebook' | 'tiktok' | 'youtube' | 'instagram'
+  final String autoReplyExecutionTarget; // 'auto' | 'browser' | 'device'
+  final String? autoReplyTargetUrls; // Danh sách link bài viết/page/video theo dõi (mỗi dòng 1 URL)
+  final String? autoReplyPrompt; // Chỉ dẫn / giọng điệu / kịch bản trả lời riêng cho AI
+  final String? autoReplyTemplates; // Mẫu câu trả lời hoặc luật từ khóa (`từ khóa => câu trả lời`, hỗ trợ `{name}`)
+  final String? autoReplySkipKeywords; // Từ khóa bỏ qua không trả lời (cách nhau dấu phẩy)
+  final int autoReplyIntervalMinutes; // Chu kỳ tự quét comment mới (phút)
+  final int autoReplyMaxPerRun; // Số comment tối đa trả lời trong 1 lượt quét
 
   PersonaProfile({
     required this.ip,
@@ -60,6 +71,16 @@ class PersonaProfile {
     this.clickerBackupPath,
     this.clickerTargetAppOrUrl,
     this.clickerHideMenu = false,
+    this.autoReplyCommentEnabled = false,
+    this.autoReplyMode = 'ai',
+    this.autoReplyPlatform = 'auto',
+    this.autoReplyExecutionTarget = 'auto',
+    this.autoReplyTargetUrls,
+    this.autoReplyPrompt,
+    this.autoReplyTemplates,
+    this.autoReplySkipKeywords,
+    this.autoReplyIntervalMinutes = 5,
+    this.autoReplyMaxPerRun = 5,
   }) : entryKey = entryKey ?? ip;
 
   PersonaProfile copyWith({
@@ -89,6 +110,16 @@ class PersonaProfile {
     String? clickerBackupPath,
     String? clickerTargetAppOrUrl,
     bool? clickerHideMenu,
+    bool? autoReplyCommentEnabled,
+    String? autoReplyMode,
+    String? autoReplyPlatform,
+    String? autoReplyExecutionTarget,
+    String? autoReplyTargetUrls,
+    String? autoReplyPrompt,
+    String? autoReplyTemplates,
+    String? autoReplySkipKeywords,
+    int? autoReplyIntervalMinutes,
+    int? autoReplyMaxPerRun,
     bool clearSmsOrderId = false,
     bool clearAvdName = false,
     bool clearPhoneNumber = false,
@@ -98,6 +129,10 @@ class PersonaProfile {
     bool clearClickerScenarioName = false,
     bool clearClickerBackupPath = false,
     bool clearClickerTargetAppOrUrl = false,
+    bool clearAutoReplyTargetUrls = false,
+    bool clearAutoReplyPrompt = false,
+    bool clearAutoReplyTemplates = false,
+    bool clearAutoReplySkipKeywords = false,
   }) {
     return PersonaProfile(
       ip: ip ?? this.ip,
@@ -126,6 +161,16 @@ class PersonaProfile {
       clickerBackupPath: clearClickerBackupPath ? null : (clickerBackupPath ?? this.clickerBackupPath),
       clickerTargetAppOrUrl: clearClickerTargetAppOrUrl ? null : (clickerTargetAppOrUrl ?? this.clickerTargetAppOrUrl),
       clickerHideMenu: clickerHideMenu ?? this.clickerHideMenu,
+      autoReplyCommentEnabled: autoReplyCommentEnabled ?? this.autoReplyCommentEnabled,
+      autoReplyMode: autoReplyMode ?? this.autoReplyMode,
+      autoReplyPlatform: autoReplyPlatform ?? this.autoReplyPlatform,
+      autoReplyExecutionTarget: autoReplyExecutionTarget ?? this.autoReplyExecutionTarget,
+      autoReplyTargetUrls: clearAutoReplyTargetUrls ? null : (autoReplyTargetUrls ?? this.autoReplyTargetUrls),
+      autoReplyPrompt: clearAutoReplyPrompt ? null : (autoReplyPrompt ?? this.autoReplyPrompt),
+      autoReplyTemplates: clearAutoReplyTemplates ? null : (autoReplyTemplates ?? this.autoReplyTemplates),
+      autoReplySkipKeywords: clearAutoReplySkipKeywords ? null : (autoReplySkipKeywords ?? this.autoReplySkipKeywords),
+      autoReplyIntervalMinutes: (autoReplyIntervalMinutes ?? this.autoReplyIntervalMinutes).clamp(1, 1440),
+      autoReplyMaxPerRun: (autoReplyMaxPerRun ?? this.autoReplyMaxPerRun).clamp(1, 50),
     );
   }
 
@@ -156,6 +201,16 @@ class PersonaProfile {
     'clicker_backup_path': clickerBackupPath,
     'clicker_target_app_or_url': clickerTargetAppOrUrl,
     'clicker_hide_menu': clickerHideMenu ? 1 : 0,
+    'auto_reply_comment_enabled': autoReplyCommentEnabled ? 1 : 0,
+    'auto_reply_mode': autoReplyMode,
+    'auto_reply_platform': autoReplyPlatform,
+    'auto_reply_execution_target': autoReplyExecutionTarget,
+    'auto_reply_target_urls': autoReplyTargetUrls,
+    'auto_reply_prompt': autoReplyPrompt,
+    'auto_reply_templates': autoReplyTemplates,
+    'auto_reply_skip_keywords': autoReplySkipKeywords,
+    'auto_reply_interval_minutes': autoReplyIntervalMinutes,
+    'auto_reply_max_per_run': autoReplyMaxPerRun,
   };
 
   factory PersonaProfile.fromJson(Map<String, dynamic> json) {
@@ -177,6 +232,41 @@ class PersonaProfile {
     final clickerHideMenu = rawClickerHideMenu == 1 ||
         rawClickerHideMenu == true ||
         rawClickerHideMenu?.toString().toLowerCase() == 'true';
+
+    final rawAutoReplyEnabled = json['auto_reply_comment_enabled'];
+    final autoReplyEnabled = rawAutoReplyEnabled == 1 ||
+        rawAutoReplyEnabled == true ||
+        rawAutoReplyEnabled?.toString().toLowerCase() == 'true';
+    final rawReplyMode = json['auto_reply_mode']?.toString().trim().toLowerCase();
+    final replyMode = (rawReplyMode == 'template' || rawReplyMode == 'hybrid' || rawReplyMode == 'ai')
+        ? rawReplyMode!
+        : 'ai';
+    final rawReplyPlatform = json['auto_reply_platform']?.toString().trim().toLowerCase();
+    final replyPlatform = (rawReplyPlatform == 'facebook' ||
+            rawReplyPlatform == 'tiktok' ||
+            rawReplyPlatform == 'youtube' ||
+            rawReplyPlatform == 'instagram' ||
+            rawReplyPlatform == 'auto')
+        ? rawReplyPlatform!
+        : 'auto';
+    final rawReplyTarget = json['auto_reply_execution_target']?.toString().trim().toLowerCase();
+    final replyTarget = (rawReplyTarget == 'browser' || rawReplyTarget == 'device' || rawReplyTarget == 'auto')
+        ? rawReplyTarget!
+        : 'auto';
+    final rawReplyUrls = json['auto_reply_target_urls']?.toString().trim();
+    final rawReplyPrompt = json['auto_reply_prompt']?.toString().trim();
+    final rawReplyTemplates = json['auto_reply_templates']?.toString().trim();
+    final rawReplySkip = json['auto_reply_skip_keywords']?.toString().trim();
+    final rawInterval = json['auto_reply_interval_minutes'];
+    final intervalMinutes = ((rawInterval is num)
+            ? rawInterval.toInt()
+            : (int.tryParse(rawInterval?.toString() ?? '') ?? 5))
+        .clamp(1, 1440);
+    final rawMaxPerRun = json['auto_reply_max_per_run'];
+    final maxPerRun = ((rawMaxPerRun is num)
+            ? rawMaxPerRun.toInt()
+            : (int.tryParse(rawMaxPerRun?.toString() ?? '') ?? 5))
+        .clamp(1, 50);
 
     return PersonaProfile(
       ip: json['ip']?.toString() ?? '',
@@ -205,6 +295,16 @@ class PersonaProfile {
       clickerBackupPath: (rawClickerBackup != null && rawClickerBackup.isNotEmpty) ? rawClickerBackup : null,
       clickerTargetAppOrUrl: (rawClickerTarget != null && rawClickerTarget.isNotEmpty) ? rawClickerTarget : null,
       clickerHideMenu: clickerHideMenu,
+      autoReplyCommentEnabled: autoReplyEnabled,
+      autoReplyMode: replyMode,
+      autoReplyPlatform: replyPlatform,
+      autoReplyExecutionTarget: replyTarget,
+      autoReplyTargetUrls: (rawReplyUrls != null && rawReplyUrls.isNotEmpty) ? rawReplyUrls : null,
+      autoReplyPrompt: (rawReplyPrompt != null && rawReplyPrompt.isNotEmpty) ? rawReplyPrompt : null,
+      autoReplyTemplates: (rawReplyTemplates != null && rawReplyTemplates.isNotEmpty) ? rawReplyTemplates : null,
+      autoReplySkipKeywords: (rawReplySkip != null && rawReplySkip.isNotEmpty) ? rawReplySkip : null,
+      autoReplyIntervalMinutes: intervalMinutes,
+      autoReplyMaxPerRun: maxPerRun,
     );
   }
 }

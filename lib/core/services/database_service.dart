@@ -9,6 +9,7 @@ import '../../models/attachment_item.dart';
 import '../../models/chat_message.dart';
 import '../../models/chat_session.dart';
 import '../../models/clicker_knowledge_model.dart';
+import '../../models/comment_reply_log_model.dart';
 import '../../models/persona_profile_model.dart';
 import '../../models/schedule_task_model.dart';
 import 'encryption_service.dart';
@@ -321,6 +322,60 @@ class DatabaseService {
     } catch (_) {}
     try {
       await _db!.execute('ALTER TABLE persona_profiles ADD COLUMN clicker_hide_menu INTEGER DEFAULT 0');
+    } catch (_) {}
+    try {
+      await _db!.execute('ALTER TABLE persona_profiles ADD COLUMN auto_reply_comment_enabled INTEGER DEFAULT 0');
+    } catch (_) {}
+    try {
+      await _db!.execute("ALTER TABLE persona_profiles ADD COLUMN auto_reply_mode TEXT DEFAULT 'ai'");
+    } catch (_) {}
+    try {
+      await _db!.execute("ALTER TABLE persona_profiles ADD COLUMN auto_reply_platform TEXT DEFAULT 'auto'");
+    } catch (_) {}
+    try {
+      await _db!.execute("ALTER TABLE persona_profiles ADD COLUMN auto_reply_execution_target TEXT DEFAULT 'auto'");
+    } catch (_) {}
+    try {
+      await _db!.execute('ALTER TABLE persona_profiles ADD COLUMN auto_reply_target_urls TEXT');
+    } catch (_) {}
+    try {
+      await _db!.execute('ALTER TABLE persona_profiles ADD COLUMN auto_reply_prompt TEXT');
+    } catch (_) {}
+    try {
+      await _db!.execute('ALTER TABLE persona_profiles ADD COLUMN auto_reply_templates TEXT');
+    } catch (_) {}
+    try {
+      await _db!.execute('ALTER TABLE persona_profiles ADD COLUMN auto_reply_skip_keywords TEXT');
+    } catch (_) {}
+    try {
+      await _db!.execute('ALTER TABLE persona_profiles ADD COLUMN auto_reply_interval_minutes INTEGER DEFAULT 5');
+    } catch (_) {}
+    try {
+      await _db!.execute('ALTER TABLE persona_profiles ADD COLUMN auto_reply_max_per_run INTEGER DEFAULT 5');
+    } catch (_) {}
+
+    // Bảng lưu lịch sử & chống trùng cho tính năng tự động trả lời bình luận theo từng profile
+    await _db!.execute('''
+      CREATE TABLE IF NOT EXISTS comment_reply_logs (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        persona_key TEXT NOT NULL,
+        persona_name TEXT NOT NULL,
+        platform TEXT DEFAULT 'facebook',
+        execution_mode TEXT DEFAULT 'browser',
+        target_url TEXT DEFAULT '',
+        comment_fingerprint TEXT NOT NULL,
+        comment_author TEXT DEFAULT '',
+        comment_text TEXT NOT NULL,
+        reply_text TEXT DEFAULT '',
+        status TEXT NOT NULL,
+        error_note TEXT,
+        created_at TEXT DEFAULT CURRENT_TIMESTAMP
+      )
+    ''');
+    try {
+      await _db!.execute(
+        'CREATE INDEX IF NOT EXISTS idx_comment_reply_persona_fp ON comment_reply_logs(persona_key, comment_fingerprint)',
+      );
     } catch (_) {}
 
     // Bảng lưu kho tri thức & kịch bản Smart-AutoClicker đã tự học theo từng phần mềm/độ phân giải
@@ -915,6 +970,36 @@ class DatabaseService {
                 ? r['clicker_target_app_or_url'].toString().trim()
                 : null,
             clickerHideMenu: r['clicker_hide_menu'] == 1,
+            autoReplyCommentEnabled: r['auto_reply_comment_enabled'] == 1,
+            autoReplyMode: (r['auto_reply_mode']?.toString().trim().isNotEmpty == true)
+                ? r['auto_reply_mode'].toString().trim()
+                : 'ai',
+            autoReplyPlatform: (r['auto_reply_platform']?.toString().trim().isNotEmpty == true)
+                ? r['auto_reply_platform'].toString().trim()
+                : 'auto',
+            autoReplyExecutionTarget: (r['auto_reply_execution_target']?.toString().trim().isNotEmpty == true)
+                ? r['auto_reply_execution_target'].toString().trim()
+                : 'auto',
+            autoReplyTargetUrls: (r['auto_reply_target_urls'] != null && r['auto_reply_target_urls'].toString().isNotEmpty)
+                ? _enc.decryptValue(r['auto_reply_target_urls'].toString())
+                : null,
+            autoReplyPrompt: (r['auto_reply_prompt'] != null && r['auto_reply_prompt'].toString().isNotEmpty)
+                ? _enc.decryptValue(r['auto_reply_prompt'].toString())
+                : null,
+            autoReplyTemplates: (r['auto_reply_templates'] != null && r['auto_reply_templates'].toString().isNotEmpty)
+                ? _enc.decryptValue(r['auto_reply_templates'].toString())
+                : null,
+            autoReplySkipKeywords: (r['auto_reply_skip_keywords'] != null && r['auto_reply_skip_keywords'].toString().isNotEmpty)
+                ? _enc.decryptValue(r['auto_reply_skip_keywords'].toString())
+                : null,
+            autoReplyIntervalMinutes: ((r['auto_reply_interval_minutes'] is num)
+                    ? (r['auto_reply_interval_minutes'] as num).toInt()
+                    : (int.tryParse(r['auto_reply_interval_minutes']?.toString() ?? '') ?? 5))
+                .clamp(1, 1440),
+            autoReplyMaxPerRun: ((r['auto_reply_max_per_run'] is num)
+                    ? (r['auto_reply_max_per_run'] as num).toInt()
+                    : (int.tryParse(r['auto_reply_max_per_run']?.toString() ?? '') ?? 5))
+                .clamp(1, 50),
           );
         }
       }
@@ -977,6 +1062,24 @@ class DatabaseService {
             ? profile.clickerTargetAppOrUrl!.trim()
             : null,
         'clicker_hide_menu': profile.clickerHideMenu ? 1 : 0,
+        'auto_reply_comment_enabled': profile.autoReplyCommentEnabled ? 1 : 0,
+        'auto_reply_mode': profile.autoReplyMode,
+        'auto_reply_platform': profile.autoReplyPlatform,
+        'auto_reply_execution_target': profile.autoReplyExecutionTarget,
+        'auto_reply_target_urls': (profile.autoReplyTargetUrls != null && profile.autoReplyTargetUrls!.trim().isNotEmpty)
+            ? _enc.encryptValue(profile.autoReplyTargetUrls!.trim())
+            : null,
+        'auto_reply_prompt': (profile.autoReplyPrompt != null && profile.autoReplyPrompt!.trim().isNotEmpty)
+            ? _enc.encryptValue(profile.autoReplyPrompt!.trim())
+            : null,
+        'auto_reply_templates': (profile.autoReplyTemplates != null && profile.autoReplyTemplates!.trim().isNotEmpty)
+            ? _enc.encryptValue(profile.autoReplyTemplates!.trim())
+            : null,
+        'auto_reply_skip_keywords': (profile.autoReplySkipKeywords != null && profile.autoReplySkipKeywords!.trim().isNotEmpty)
+            ? _enc.encryptValue(profile.autoReplySkipKeywords!.trim())
+            : null,
+        'auto_reply_interval_minutes': profile.autoReplyIntervalMinutes.clamp(1, 1440),
+        'auto_reply_max_per_run': profile.autoReplyMaxPerRun.clamp(1, 50),
         'updated_at': DateTime.now().toIso8601String(),
       };
       await db.insert(
@@ -1047,6 +1150,24 @@ class DatabaseService {
                 ? p.clickerTargetAppOrUrl!.trim()
                 : null,
             'clicker_hide_menu': p.clickerHideMenu ? 1 : 0,
+            'auto_reply_comment_enabled': p.autoReplyCommentEnabled ? 1 : 0,
+            'auto_reply_mode': p.autoReplyMode,
+            'auto_reply_platform': p.autoReplyPlatform,
+            'auto_reply_execution_target': p.autoReplyExecutionTarget,
+            'auto_reply_target_urls': (p.autoReplyTargetUrls != null && p.autoReplyTargetUrls!.trim().isNotEmpty)
+                ? _enc.encryptValue(p.autoReplyTargetUrls!.trim())
+                : null,
+            'auto_reply_prompt': (p.autoReplyPrompt != null && p.autoReplyPrompt!.trim().isNotEmpty)
+                ? _enc.encryptValue(p.autoReplyPrompt!.trim())
+                : null,
+            'auto_reply_templates': (p.autoReplyTemplates != null && p.autoReplyTemplates!.trim().isNotEmpty)
+                ? _enc.encryptValue(p.autoReplyTemplates!.trim())
+                : null,
+            'auto_reply_skip_keywords': (p.autoReplySkipKeywords != null && p.autoReplySkipKeywords!.trim().isNotEmpty)
+                ? _enc.encryptValue(p.autoReplySkipKeywords!.trim())
+                : null,
+            'auto_reply_interval_minutes': p.autoReplyIntervalMinutes.clamp(1, 1440),
+            'auto_reply_max_per_run': p.autoReplyMaxPerRun.clamp(1, 50),
             'updated_at': DateTime.now().toIso8601String(),
           },
           conflictAlgorithm: ConflictAlgorithm.replace,
@@ -1371,6 +1492,81 @@ class DatabaseService {
     try {
       final db = await _getDb();
       await db.delete('clicker_activity_logs');
+    } catch (_) {}
+  }
+
+  // ================= AUTO-REPLY COMMENT LOGS CRUD =================
+
+  /// Kiểm tra một bình luận (theo fingerprint) đã từng được profile này trả lời chưa (chống spam lặp).
+  Future<bool> hasRepliedToComment(String personaKey, String commentFingerprint) async {
+    try {
+      final db = await _getDb();
+      final rows = await db.query(
+        'comment_reply_logs',
+        columns: ['id'],
+        where: "persona_key = ? AND comment_fingerprint = ? AND status = 'replied'",
+        whereArgs: [personaKey.trim(), commentFingerprint.trim()],
+        limit: 1,
+      );
+      return rows.isNotEmpty;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  Future<int> insertCommentReplyLog(CommentReplyLog log) async {
+    try {
+      final db = await _getDb();
+      return await db.insert('comment_reply_logs', log.toMap());
+    } catch (e) {
+      debugPrint('Lỗi insertCommentReplyLog: $e');
+      return -1;
+    }
+  }
+
+  Future<List<CommentReplyLog>> getCommentReplyLogs({
+    String? personaKey,
+    int limit = 100,
+  }) async {
+    try {
+      final db = await _getDb();
+      final hasKey = personaKey != null && personaKey.trim().isNotEmpty;
+      final rows = await db.query(
+        'comment_reply_logs',
+        where: hasKey ? 'persona_key = ?' : null,
+        whereArgs: hasKey ? [personaKey.trim()] : null,
+        orderBy: 'created_at DESC, id DESC',
+        limit: limit,
+      );
+      return rows.map((r) => CommentReplyLog.fromMap(r)).toList();
+    } catch (_) {
+      return [];
+    }
+  }
+
+  Future<int> countCommentRepliesForPersona(String personaKey) async {
+    try {
+      final db = await _getDb();
+      final rows = await db.rawQuery(
+        "SELECT COUNT(*) AS cnt FROM comment_reply_logs WHERE persona_key = ? AND status = 'replied'",
+        [personaKey.trim()],
+      );
+      if (rows.isEmpty) return 0;
+      final v = rows.first['cnt'];
+      return (v is num) ? v.toInt() : (int.tryParse(v?.toString() ?? '') ?? 0);
+    } catch (_) {
+      return 0;
+    }
+  }
+
+  Future<void> clearCommentReplyLogs({String? personaKey}) async {
+    try {
+      final db = await _getDb();
+      if (personaKey != null && personaKey.trim().isNotEmpty) {
+        await db.delete('comment_reply_logs', where: 'persona_key = ?', whereArgs: [personaKey.trim()]);
+      } else {
+        await db.delete('comment_reply_logs');
+      }
     } catch (_) {}
   }
 }

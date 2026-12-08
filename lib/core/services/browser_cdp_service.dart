@@ -166,6 +166,19 @@ class BrowserCdpService {
     return v?.toString() ?? '{}';
   }
 
+  /// Thực thi biểu thức JavaScript tùy chỉnh trên tab đang hoạt động của trình duyệt profile.
+  Future<dynamic> evaluateJs(String trackKey, String js) async {
+    final page = await _page(trackKey);
+    return _eval(page, js);
+  }
+
+  /// Chèn văn bản UTF-8 trực tiếp vào phần tử đang focus bằng CDP Input.insertText (hỗ trợ chuẩn dấu tiếng Việt).
+  Future<void> insertText(String trackKey, String text) async {
+    final page = await _page(trackKey);
+    await page.send('Input.insertText', {'text': text});
+    await Future.delayed(const Duration(milliseconds: 350));
+  }
+
   /// Định vị phần tử theo element_id (từ snapshot) hoặc theo nội dung chữ / aria-label
   String _locateJs({int? elementId, String? text}) {
     final idJs = elementId != null ? '"$elementId"' : 'null';

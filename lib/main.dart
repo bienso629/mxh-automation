@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:provider/provider.dart';
+import 'core/services/auto_reply_comment_service.dart';
 import 'core/services/database_service.dart';
 import 'core/services/local_config_service.dart';
 import 'core/services/persona_service.dart';
@@ -66,6 +67,7 @@ class TaduCloudAiAgentApp extends StatelessWidget {
         ChangeNotifierProvider(create: (_) => ProfileProvider()),
         ChangeNotifierProvider(create: (_) => ScheduleProvider()),
         ChangeNotifierProvider.value(value: Socks5ProxyService()),
+        ChangeNotifierProvider.value(value: AutoReplyCommentService()),
       ],
       child: MaterialApp(
         title: 'Diễn viên MXH',
@@ -129,6 +131,7 @@ class _AuthGateState extends State<AuthGate> with WidgetsBindingObserver {
         serverProv.resetForUserSwitch();
         chatProv.resetForUserSwitch();
         schedProv.resetForUserSwitch();
+        AutoReplyCommentService().resetForUserSwitch();
         if (wasAuthenticated && currentKey.isEmpty && mounted) {
           // Đóng mọi hộp thoại đang mở để người dùng thấy ngay màn hình đăng nhập và thông báo bị đăng xuất
           Navigator.of(context).popUntil((route) => route.isFirst);
