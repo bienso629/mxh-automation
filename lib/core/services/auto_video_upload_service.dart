@@ -4,6 +4,7 @@ import 'dart:io';
 import 'package:crypto/crypto.dart';
 import 'package:flutter/foundation.dart';
 import 'package:path/path.dart' as p;
+import 'package:path_provider/path_provider.dart';
 import '../../models/persona_profile_model.dart';
 import '../../models/video_upload_log_model.dart';
 import 'adb_manager_service.dart';
@@ -195,13 +196,80 @@ class AutoVideoUploadService extends ChangeNotifier {
 
   // ==================== PURE / STATIC HELPERS ====================
 
-  /// Sinh đường dẫn thư mục thả video mặc định riêng cho từng Profile trong `Documents/DienVienMXH_Videos/`.
+  static String? _cachedDocumentsDirPath;
+
+  /// Ghi đè thư mục gốc Documents (dùng cho unit test để không tạo rác trong Documents thật).
+  @visibleForTesting
+  static void setDocumentsBaseDirForTest(String? dirPath) {
+    _cachedDocumentsDirPath = dirPath;
+  }
+
+  /// Lấy đúng thư mục `Documents` thật của hệ điều hành (hỗ trợ cả Windows có OneDrive Documents redirection).
+  static Future<String> initDocumentsBaseDir() async {
+    try {
+      final docDir = await getApplicationDocumentsDirectory();
+      if (docDir.path.trim().isNotEmpty) {
+        _cachedDocumentsDirPath = p.normalize(docDir.path.trim());
+        return _cachedDocumentsDirPath!;
+      }
+    } catch (_) {
+      // Môi trường unit test không có plugin platform -> dùng fallback bên dưới
+    }
+    final fallback = _resolveFallbackDocumentsDir();
+    _cachedDocumentsDirPath = fallback;
+    return fallback;
+  }
+
+  static String _resolveFallbackDocumentsDir() {
+    final userProfile = Platform.environment['USERPROFILE']?.trim() ?? '';
+    final homeEnv = Platform.environment['HOME']?.trim() ?? '';
+    final home = userProfile.isNotEmpty
+        ? userProfile
+        : (homeEnv.isNotEmpty ? homeEnv : Directory.systemTemp.path);
+
+    if (Platform.isWindows) {
+      // Trên Windows 10/11 bật sao lưu OneDrive, thư mục Documents mà người dùng mở trong Explorer là OneDrive\Documents
+      final oneDriveDocs = p.join(home, 'OneDrive', 'Documents');
+      final stdDocs = p.join(home, 'Documents');
+      if (Directory(oneDriveDocs).existsSync() && !Directory(stdDocs).existsSync()) {
+        return p.normalize(oneDriveDocs);
+      }
+      return p.normalize(stdDocs);
+    }
+    return p.normalize(p.join(home, 'Documents'));
+  }
+
+  /// Thư mục gốc chứa toàn bộ thư mục thả video của các nick ảo (`<Documents>/DienVienMXH_Videos`).
+  static String resolveRootWatchFolder() {
+    final baseDocs = (_cachedDocumentsDirPath != null && _cachedDocumentsDirPath!.trim().isNotEmpty)
+        ? _cachedDocumentsDirPath!.trim()
+        : _resolveFallbackDocumentsDir();
+    return p.normalize(p.join(baseDocs, 'DienVienMXH_Videos'));
+  }
+
+  /// Tạo sẵn thư mục gốc `DienVienMXH_Videos` trên máy tính nếu chưa tồn tại.
+  static Directory ensureRootWatchFolderExists() {
+    final rootDir = Directory(resolveRootWatchFolder());
+    if (!rootDir.existsSync()) {
+      rootDir.createSync(recursive: true);
+    }
+    return rootDir;
+  }
+
+  /// Tạo sẵn thư mục gốc và toàn bộ thư mục con riêng cho từng profile trong [personas].
+  static List<Directory> ensureAllWatchFoldersExist(Map<String, PersonaProfile> personas) {
+    ensureRootWatchFolderExists();
+    final created = <Directory>[];
+    for (final pItem in personas.values) {
+      try {
+        created.add(ensureWatchFolderExists(pItem));
+      } catch (_) {}
+    }
+    return created;
+  }
+
+  /// Sinh đường dẫn thư mục thả video mặc định riêng cho từng Profile trong `<Documents>/DienVienMXH_Videos/`.
   static String resolveDefaultWatchFolder(PersonaProfile persona) {
-    final home = Platform.environment['USERPROFILE']?.trim().isNotEmpty == true
-        ? Platform.environment['USERPROFILE']!.trim()
-        : (Platform.environment['HOME']?.trim().isNotEmpty == true
-            ? Platform.environment['HOME']!.trim()
-            : Directory.systemTemp.path);
     final rawName = removeVietnameseDiacritics(persona.name.trim())
         .replaceAll(RegExp(r'[^a-zA-Z0-9_-]+'), '_')
         .replaceAll(RegExp(r'_+'), '_')
@@ -211,12 +279,12 @@ class AutoVideoUploadService extends ChangeNotifier {
         .replaceAll(RegExp(r'_+'), '_')
         .replaceAll(RegExp(r'^_|_$'), '');
     final folderName = rawName.isNotEmpty ? '${rawName}_$safeKey' : 'profile_$safeKey';
-    return p.join(home, 'Documents', 'DienVienMXH_Videos', folderName);
+    return p.normalize(p.join(resolveRootWatchFolder(), folderName));
   }
 
   static String resolveEffectiveWatchFolder(PersonaProfile persona) {
     final custom = persona.videoWatchFolder?.trim() ?? '';
-    return custom.isNotEmpty ? custom : resolveDefaultWatchFolder(persona);
+    return custom.isNotEmpty ? p.normalize(custom) : resolveDefaultWatchFolder(persona);
   }
 
   /// Tạo sẵn thư mục thả video (nếu chưa có) và trả về [Directory].
@@ -231,7 +299,7 @@ class AutoVideoUploadService extends ChangeNotifier {
   /// Mở thư mục thả video trực tiếp bằng trình quản lý tệp hệ điều hành (Explorer / Finder / xdg-open).
   static Future<bool> openFolderInSystemExplorer(String folderPath) async {
     try {
-      final dir = Directory(folderPath);
+      final dir = Directory(p.normalize(folderPath));
       if (!dir.existsSync()) {
         dir.createSync(recursive: true);
       }
@@ -387,12 +455,20 @@ class AutoVideoUploadService extends ChangeNotifier {
 
   // ==================== WATCHER LIFECYCLE ====================
 
-  /// Đồng bộ watcher tự động với toàn bộ danh sách profiles đã lưu.
+  /// Đồng bộ thư mục thả video và watcher tự động với toàn bộ danh sách profiles đã lưu.
+  /// Luôn tạo sẵn thư mục gốc + thư mục riêng cho MỌI profile trên đĩa ngay lập tức để người dùng thấy sẵn.
   void syncWatchersWithPersonas(Map<String, PersonaProfile> personas) {
+    try {
+      ensureRootWatchFolderExists();
+    } catch (_) {}
+
     final activeKeys = <String>{};
     for (final entry in personas.entries) {
       final pItem = entry.value;
       final key = pItem.effectiveEntryKey;
+      try {
+        ensureWatchFolderExists(pItem);
+      } catch (_) {}
       if (pItem.autoPostVideoEnabled) {
         activeKeys.add(key);
         if (!isWatching(key)) {

@@ -15,10 +15,12 @@ void main() {
   setUpAll(() async {
     await DatabaseService().switchUser(testUserKey);
     tempRoot = Directory.systemTemp.createTempSync('agent_mxh_autovideo_test_');
+    AutoVideoUploadService.setDocumentsBaseDirForTest(p.join(tempRoot.path, 'FakeDocuments'));
   });
 
   tearDownAll(() async {
     AutoVideoUploadService().resetForUserSwitch();
+    AutoVideoUploadService.setDocumentsBaseDirForTest(null);
     final dbPath = DatabaseService().resolvedPath;
     await DatabaseService().closeForLogout();
     if (dbPath != null && File(dbPath).existsSync()) {
@@ -108,6 +110,57 @@ void main() {
 
       await DatabaseService().clearVideoUploadLogs(personaKey: key);
       expect(await DatabaseService().hasUploadedVideo(key, fp), isFalse);
+    });
+
+    test('Profile mới mặc định bật autoPostVideoEnabled và syncWatchersWithPersonas tự tạo sẵn thư mục cho MỌI nick trên đĩa', () {
+      final pOn = PersonaProfile(
+        ip: '127.0.0.1',
+        entryKey: '127.0.0.1##auto_dir_1',
+        name: 'Nick Một',
+        age: 24,
+        gender: 'Nữ',
+        bio: '',
+        avatarPrompt: '',
+      );
+      final pOff = PersonaProfile(
+        ip: '127.0.0.1',
+        entryKey: '127.0.0.1##auto_dir_2',
+        name: 'Nick Hai',
+        age: 26,
+        gender: 'Nam',
+        bio: '',
+        avatarPrompt: '',
+        autoPostVideoEnabled: false,
+      );
+
+      // Mặc định bật tự động theo dõi thư mục thả video cho profile mới (và bản ghi JSON cũ chưa có khóa)
+      expect(pOn.autoPostVideoEnabled, isTrue);
+      expect(
+        PersonaProfile.fromJson({'ip': '127.0.0.1', 'name': 'Legacy', 'age': 25, 'gender': 'Nam', 'bio': ''}).autoPostVideoEnabled,
+        isTrue,
+      );
+      expect(pOff.autoPostVideoEnabled, isFalse);
+
+      final svc = AutoVideoUploadService.forTest();
+      svc.syncWatchersWithPersonas({
+        pOn.effectiveEntryKey: pOn,
+        pOff.effectiveEntryKey: pOff,
+      });
+
+      final rootDir = Directory(AutoVideoUploadService.resolveRootWatchFolder());
+      final dirOn = Directory(AutoVideoUploadService.resolveEffectiveWatchFolder(pOn));
+      final dirOff = Directory(AutoVideoUploadService.resolveEffectiveWatchFolder(pOff));
+
+      // Cả thư mục gốc lẫn thư mục riêng của từng nick đều được tạo thật trên đĩa ngay lập tức
+      expect(rootDir.existsSync(), isTrue);
+      expect(dirOn.existsSync(), isTrue);
+      expect(dirOff.existsSync(), isTrue);
+
+      // Nick bật -> đang theo dõi; nick tắt -> vẫn có sẵn thư mục nhưng không bật watcher
+      expect(svc.isWatching(pOn.effectiveEntryKey), isTrue);
+      expect(svc.isWatching(pOff.effectiveEntryKey), isFalse);
+
+      svc.resetForUserSwitch();
     });
   });
 

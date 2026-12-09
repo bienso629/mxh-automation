@@ -3,6 +3,7 @@ import 'dart:io';
 import 'package:http/http.dart' as http;
 import 'package:path/path.dart' as p;
 import '../../models/persona_profile_model.dart';
+import 'auto_video_upload_service.dart';
 import 'database_service.dart';
 import 'local_config_service.dart';
 import 'storage_service.dart';
@@ -234,6 +235,10 @@ class PersonaService {
       await file.writeAsString(const JsonEncoder.withIndent('  ').convert(mapToSave));
     } catch (_) {}
 
+    try {
+      AutoVideoUploadService.ensureWatchFolderExists(persona);
+    } catch (_) {}
+
     return dbOk;
   }
 
@@ -255,6 +260,9 @@ class PersonaService {
         mapToSave[ip] = profile.toJson();
       });
       await file.writeAsString(const JsonEncoder.withIndent('  ').convert(mapToSave));
+    } catch (_) {}
+    try {
+      AutoVideoUploadService.ensureAllWatchFoldersExist(personas);
     } catch (_) {}
   }
 

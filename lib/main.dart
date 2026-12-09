@@ -27,6 +27,12 @@ void main() async {
     await StorageService().init();
   } catch (_) {}
 
+  // Xác định đúng thư mục Documents thật của hệ điều hành (kể cả Windows dùng OneDrive Documents) và tạo sẵn thư mục gốc thả video
+  try {
+    await AutoVideoUploadService.initDocumentsBaseDir();
+    AutoVideoUploadService.ensureRootWatchFolderExists();
+  } catch (_) {}
+
   // Initialize Database and Local Config only for currently authenticated user
   try {
     final storage = StorageService();
@@ -145,7 +151,9 @@ class _AuthGateState extends State<AuthGate> with WidgetsBindingObserver {
           serverProv.loadServers();
           chatProv.initChat();
           schedProv.loadTasks();
-          PersonaService().loadSavedPersonas(forceReload: true).then((m) {
+          AutoVideoUploadService.initDocumentsBaseDir().then((_) async {
+            AutoVideoUploadService.ensureRootWatchFolderExists();
+            final m = await PersonaService().loadSavedPersonas(forceReload: true);
             AutoVideoUploadService().syncWatchersWithPersonas(m);
           });
         }

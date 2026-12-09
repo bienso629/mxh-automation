@@ -88,7 +88,7 @@ class PersonaProfile {
     this.autoReplySkipKeywords,
     this.autoReplyIntervalMinutes = 5,
     this.autoReplyMaxPerRun = 5,
-    this.autoPostVideoEnabled = false,
+    this.autoPostVideoEnabled = true,
     this.videoWatchFolder,
     this.autoPostVideoPlatform = 'facebook',
     this.autoPostVideoExecutionTarget = 'auto',
@@ -304,9 +304,11 @@ class PersonaProfile {
         .clamp(1, 50);
 
     final rawAutoPostEnabled = json['auto_post_video_enabled'];
-    final autoPostEnabled = rawAutoPostEnabled == 1 ||
-        rawAutoPostEnabled == true ||
-        rawAutoPostEnabled?.toString().toLowerCase() == 'true';
+    final autoPostEnabled = rawAutoPostEnabled == null
+        ? true
+        : (rawAutoPostEnabled == 1 ||
+            rawAutoPostEnabled == true ||
+            rawAutoPostEnabled.toString().toLowerCase() == 'true');
     final rawWatchFolder = json['video_watch_folder']?.toString().trim();
     final rawPostPlatform = json['auto_post_video_platform']?.toString().trim().toLowerCase();
     final postPlatform = (rawPostPlatform == 'facebook' ||

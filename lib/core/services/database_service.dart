@@ -355,7 +355,7 @@ class DatabaseService {
       await _db!.execute('ALTER TABLE persona_profiles ADD COLUMN auto_reply_max_per_run INTEGER DEFAULT 5');
     } catch (_) {}
     try {
-      await _db!.execute('ALTER TABLE persona_profiles ADD COLUMN auto_post_video_enabled INTEGER DEFAULT 0');
+      await _db!.execute('ALTER TABLE persona_profiles ADD COLUMN auto_post_video_enabled INTEGER DEFAULT 1');
     } catch (_) {}
     try {
       await _db!.execute('ALTER TABLE persona_profiles ADD COLUMN video_watch_folder TEXT');
@@ -371,6 +371,33 @@ class DatabaseService {
     } catch (_) {}
     try {
       await _db!.execute('ALTER TABLE persona_profiles ADD COLUMN auto_post_video_move_done INTEGER DEFAULT 1');
+    } catch (_) {}
+
+    // Đánh dấu các migration chạy một lần để nâng cấp profile cũ (v1.3.6/v1.3.7) sang mặc định bật thư mục thả video
+    await _db!.execute('''
+      CREATE TABLE IF NOT EXISTS app_migrations (
+        migration_key TEXT PRIMARY KEY,
+        applied_at TEXT DEFAULT CURRENT_TIMESTAMP
+      )
+    ''');
+    try {
+      const migKey = 'auto_video_watch_default_v138';
+      final migRows = await _db!.query(
+        'app_migrations',
+        where: 'migration_key = ?',
+        whereArgs: [migKey],
+        limit: 1,
+      );
+      if (migRows.isEmpty) {
+        await _db!.execute(
+          'UPDATE persona_profiles SET auto_post_video_enabled = 1 WHERE (video_watch_folder IS NULL OR video_watch_folder = "") AND (auto_post_video_enabled IS NULL OR auto_post_video_enabled = 0)',
+        );
+        await _db!.insert(
+          'app_migrations',
+          {'migration_key': migKey},
+          conflictAlgorithm: ConflictAlgorithm.ignore,
+        );
+      }
     } catch (_) {}
 
     // Bảng lưu lịch sử & chống trùng cho tính năng tự động đăng video từ thư mục theo từng profile
@@ -1043,7 +1070,7 @@ class DatabaseService {
                     ? (r['auto_reply_max_per_run'] as num).toInt()
                     : (int.tryParse(r['auto_reply_max_per_run']?.toString() ?? '') ?? 5))
                 .clamp(1, 50),
-            autoPostVideoEnabled: r['auto_post_video_enabled'] == 1,
+            autoPostVideoEnabled: r['auto_post_video_enabled'] == null ? true : r['auto_post_video_enabled'] == 1,
             videoWatchFolder: (r['video_watch_folder'] != null && r['video_watch_folder'].toString().isNotEmpty)
                 ? _enc.decryptValue(r['video_watch_folder'].toString())
                 : null,

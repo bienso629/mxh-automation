@@ -78,6 +78,7 @@ class _ProfilesScreenState extends State<ProfilesScreen> {
 
   Future<void> _loadPersonas({bool forceReload = false}) async {
     final saved = await _personaService.loadSavedPersonas(forceReload: forceReload);
+    await AutoVideoUploadService.initDocumentsBaseDir();
     AutoVideoUploadService().syncWatchersWithPersonas(saved);
     unawaited(_socks5Service.refreshRuntimeStates());
     List<String> avdList = [];
@@ -122,6 +123,7 @@ class _ProfilesScreenState extends State<ProfilesScreen> {
         setState(() {
           _personas.addAll(newPersonas);
         });
+        AutoVideoUploadService().syncWatchersWithPersonas(_personas);
         AppToast.success(context, 'AI đã tạo thành công hồ sơ cho ${newPersonas.length} IP');
       }
     } catch (e) {
@@ -3865,6 +3867,47 @@ class _ProfilesScreenState extends State<ProfilesScreen> {
                 Row(
                   mainAxisSize: MainAxisSize.min,
                   children: [
+                    // Nút mở nhanh thư mục gốc chứa toàn bộ thư mục thả video riêng của từng nick ảo
+                    Tooltip(
+                      message: 'Tạo sẵn & mở thư mục gốc chứa thư mục thả video riêng của từng nick ảo (${AutoVideoUploadService.resolveRootWatchFolder()})',
+                      child: OutlinedButton.icon(
+                        onPressed: () async {
+                          final currentContext = context;
+                          await AutoVideoUploadService.initDocumentsBaseDir();
+                          AutoVideoUploadService().syncWatchersWithPersonas(_personas);
+                          final rootDir = AutoVideoUploadService.ensureRootWatchFolderExists();
+                          final ok = await AutoVideoUploadService.openFolderInSystemExplorer(rootDir.path);
+                          if (!currentContext.mounted) return;
+                          if (ok) {
+                            AppToast.success(
+                              currentContext,
+                              'Đã mở thư mục video (${_personas.length} nick ảo): ${rootDir.path}',
+                            );
+                          } else {
+                            AppToast.info(
+                              currentContext,
+                              'Đường dẫn thư mục video: ${rootDir.path}',
+                            );
+                          }
+                        },
+                        icon: const Icon(Icons.video_library_rounded, size: 16, color: AppColors.accent),
+                        label: const Text(
+                          'Thư mục video',
+                          style: TextStyle(fontWeight: FontWeight.bold, fontSize: 13, color: AppColors.accent),
+                        ),
+                        style: OutlinedButton.styleFrom(
+                          side: const BorderSide(color: AppColors.accent, width: 1.2),
+                          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
+                          minimumSize: const Size(0, 36),
+                          shape: RoundedRectangleBorder(
+                            borderRadius: BorderRadius.circular(4),
+                          ),
+                        ),
+                      ),
+                    ),
+
+                    const SizedBox(width: 10),
+
                     // Nút "Sửa chữa Profiles / Browser" giúp user giải phóng lock và sửa lỗi treo Chrome
                     OutlinedButton.icon(
                       onPressed: _isRepairing
@@ -5371,6 +5414,7 @@ class _ProfilesScreenState extends State<ProfilesScreen> {
         setState(() {
           _personas[saved.effectiveEntryKey] = saved;
         });
+        AutoVideoUploadService().syncWatchersWithPersonas(_personas);
         AppToast.success(context, 'Đã thêm profile "${saved.name}" dùng chung IP ${item.ip}');
       }
     } catch (e) {
