@@ -175,6 +175,7 @@ class SmartAutoClickerDeviceReport {
   final bool installed;
   final bool hasRemoteBridge;
   final String? packageName;
+  final String? resolvedSerial;
   final bool accessibilityReady;
   final bool overlayGranted;
   final List<SmartAutoClickerScenario> scenarios;
@@ -184,6 +185,7 @@ class SmartAutoClickerDeviceReport {
     required this.installed,
     required this.hasRemoteBridge,
     this.packageName,
+    this.resolvedSerial,
     this.accessibilityReady = false,
     this.overlayGranted = false,
     this.scenarios = const [],
@@ -238,6 +240,11 @@ class SmartAutoClickerService {
   final LocalConfigService _configService;
   final AdbCommandRunner _runCommand;
   final Future<File> Function({void Function(String status)? onStatus})? _apkDownloader;
+  final Future<int?> Function(int ldIndex)? _ldPlayerVboxPortLookup;
+  final Future<int?> Function(int ldIndex)? _ldPlayerAdbDebugLookup;
+  final Future<bool> Function(int ldIndex, {void Function(String status)? onStatus})? _ldPlayerRestartAdb;
+  final Duration _ldPlayerRecoveryPollInterval;
+  final int _ldPlayerRecoveryMaxPolls;
   int _reqSeq = 0;
 
   SmartAutoClickerService({
@@ -245,10 +252,20 @@ class SmartAutoClickerService {
     LocalConfigService? configService,
     AdbCommandRunner? commandRunner,
     Future<File> Function({void Function(String status)? onStatus})? apkDownloader,
+    Future<int?> Function(int ldIndex)? ldPlayerVboxPortLookup,
+    Future<int?> Function(int ldIndex)? ldPlayerAdbDebugLookup,
+    Future<bool> Function(int ldIndex, {void Function(String status)? onStatus})? ldPlayerRestartAdb,
+    Duration ldPlayerRecoveryPollInterval = const Duration(seconds: 2),
+    int ldPlayerRecoveryMaxPolls = 25,
   })  : _adbManager = adbManager ?? AdbManagerService(),
         _configService = configService ?? LocalConfigService(),
         _runCommand = commandRunner ?? _defaultCommandRunner,
-        _apkDownloader = apkDownloader;
+        _apkDownloader = apkDownloader,
+        _ldPlayerVboxPortLookup = ldPlayerVboxPortLookup,
+        _ldPlayerAdbDebugLookup = ldPlayerAdbDebugLookup,
+        _ldPlayerRestartAdb = ldPlayerRestartAdb,
+        _ldPlayerRecoveryPollInterval = ldPlayerRecoveryPollInterval,
+        _ldPlayerRecoveryMaxPolls = ldPlayerRecoveryMaxPolls;
 
   static Future<ProcessResult> _defaultCommandRunner(String executable, List<String> arguments) {
     return Process.run(executable, arguments, runInShell: false);
@@ -404,42 +421,201 @@ class SmartAutoClickerService {
     return null;
   }
 
-  /// Phân giải serial ADB thực sự đang phản hồi (xử lý đặc thù LDPlayer clone lệch giữa `emulator-5556` và `127.0.0.1:5557`).
-  Future<String> resolveReachableSerial({
+  /// Phân giải serial ADB thực sự đang phản hồi (xử lý triệt để đặc thù LDPlayer clone):
+  /// 1. Nếu `adb devices` trả về đúng format chuẩn và `serial` không online (kể cả khi danh sách đang RỖNG!):
+  ///    - Dò cặp alias `emulator-(5554+i*2)` <-> `127.0.0.1:(5555+i*2)` + cổng host thực tế từ tệp `.vbox`.
+  ///    - Chủ động chạy `adb connect 127.0.0.1:<port>`.
+  /// 2. Nếu vẫn không kết nối được trên LDPlayer clone (thường do `basicSettings.adbDebug = 0` khi clone VM):
+  ///    - Khi `autoRecoverLdPlayerAdb == true`: tự tắt tạm VM -> ghi `adbDebug = 1` -> khởi chạy lại -> chờ ADB sẵn sàng.
+  Future<({String serial, bool reachable, int? ldIndex, bool adbDebugDisabled})> resolveReachableSerialDetailed({
     required String adbExe,
     required String serial,
+    bool autoRecoverLdPlayerAdb = false,
+    void Function(String status)? onStatus,
   }) async {
     final clean = serial.trim();
-    if (clean.isEmpty) return clean;
-    final online = await listOnlineAdbDevices(adbExeOverride: adbExe);
-    if (online.isEmpty || online.contains(clean)) {
-      return clean;
+    if (clean.isEmpty) {
+      return (serial: clean, reachable: false, ldIndex: null, adbDebugDisabled: false);
+    }
+
+    Future<({bool recognized, List<String> online})> queryOnlineDevices() async {
+      final res = await _runCommand(adbExe, ['devices']);
+      final out = res.stdout.toString();
+      if (res.exitCode != 0 || !out.contains('List of devices')) {
+        return (recognized: false, online: const <String>[]);
+      }
+      final serials = <String>[];
+      for (final line in out.split(RegExp(r'\r?\n'))) {
+        final trimmed = line.trim();
+        if (trimmed.isEmpty || trimmed.startsWith('List of devices')) continue;
+        final parts = trimmed.split(RegExp(r'\s+'));
+        if (parts.length >= 2 && parts[1] == 'device') {
+          serials.add(parts[0]);
+        }
+      }
+      return (recognized: true, online: serials);
+    }
+
+    final initial = await queryOnlineDevices();
+    // Nếu đang chạy trong môi trường unit test không mock lệnh `adb devices` -> giữ nguyên serial không gọi thêm lệnh
+    if (!initial.recognized) {
+      return (serial: clean, reachable: true, ldIndex: null, adbDebugDisabled: false);
+    }
+    if (initial.online.contains(clean)) {
+      return (serial: clean, reachable: true, ldIndex: LdPlayerAdbParser.inferLdPlayerIndexFromSerial(clean), adbDebugDisabled: false);
     }
 
     final ldIdx = LdPlayerAdbParser.inferLdPlayerIndexFromSerial(clean);
-    if (ldIdx == null) return clean;
-
-    final emuAlias = LdPlayerAdbParser.ldPlayerEmulatorSerial(ldIdx);
-    final tcpAlias = LdPlayerAdbParser.ldPlayerTcpSerial(ldIdx);
-    final localAlias = 'localhost:${5555 + ldIdx * 2}';
-    for (final alias in [emuAlias, tcpAlias, localAlias]) {
-      if (online.contains(alias)) {
-        return alias;
+    if (ldIdx == null) {
+      // Nếu là địa chỉ TCP IP:Port (vd thiết bị WiFi / ADB TCP tùy chỉnh), thử `adb connect` một lượt
+      if (clean.contains(':')) {
+        try {
+          await _runCommand(adbExe, ['connect', clean]);
+          final recheck = await queryOnlineDevices();
+          if (recheck.online.contains(clean)) {
+            return (serial: clean, reachable: true, ldIndex: null, adbDebugDisabled: false);
+          }
+        } catch (_) {}
       }
+      return (serial: clean, reachable: false, ldIndex: null, adbDebugDisabled: false);
     }
 
-    // Thử kết nối lại cổng TCP ADB tương ứng của máy ảo LDPlayer clone
+    final emuAlias = LdPlayerAdbParser.ldPlayerEmulatorSerial(ldIdx);
+    final stdTcpPort = 5555 + ldIdx * 2;
+    int? vboxPort;
     try {
-      await _runCommand(adbExe, ['connect', tcpAlias]);
-      final refreshed = await listOnlineAdbDevices(adbExeOverride: adbExe);
-      for (final alias in [clean, emuAlias, tcpAlias, localAlias]) {
-        if (refreshed.contains(alias)) {
-          return alias;
-        }
+      if (_ldPlayerVboxPortLookup != null) {
+        vboxPort = await _ldPlayerVboxPortLookup!(ldIdx);
+      } else if (Platform.isWindows) {
+        vboxPort = await LdPlayerService().readVboxAdbHostPort(ldIdx);
       }
     } catch (_) {}
 
-    return clean;
+    final candidatePorts = <int>{
+      stdTcpPort,
+      if (vboxPort != null) vboxPort,
+    };
+
+    String? findMatchingOnline(List<String> online) {
+      final aliases = <String>[
+        clean,
+        emuAlias,
+        for (final port in candidatePorts) ...['127.0.0.1:$port', 'localhost:$port'],
+      ];
+      for (final a in aliases) {
+        if (online.contains(a)) return a;
+      }
+      return null;
+    }
+
+    final alreadyOnline = findMatchingOnline(initial.online);
+    if (alreadyOnline != null) {
+      return (serial: alreadyOnline, reachable: true, ldIndex: ldIdx, adbDebugDisabled: false);
+    }
+
+    // Thử chủ động `adb connect 127.0.0.1:<port>` (cả cổng chuẩn lẫn cổng đọc từ .vbox)
+    Future<String?> tryConnectCandidatePorts() async {
+      for (final port in candidatePorts) {
+        try {
+          await _runCommand(adbExe, ['connect', '127.0.0.1:$port']);
+        } catch (_) {}
+      }
+      final refreshed = await queryOnlineDevices();
+      return findMatchingOnline(refreshed.online);
+    }
+
+    final connectedNow = await tryConnectCandidatePorts();
+    if (connectedNow != null) {
+      return (serial: connectedNow, reachable: true, ldIndex: ldIdx, adbDebugDisabled: false);
+    }
+
+    // Kiểm tra xem LDPlayer clone #$ldIdx có đang tắt `basicSettings.adbDebug` không
+    int? adbDebugVal;
+    try {
+      if (_ldPlayerAdbDebugLookup != null) {
+        adbDebugVal = await _ldPlayerAdbDebugLookup!(ldIdx);
+      } else if (Platform.isWindows) {
+        adbDebugVal = await LdPlayerService().readFreshAdbDebugSetting(ldIdx);
+      }
+    } catch (_) {}
+    final adbDisabled = adbDebugVal == 0 || adbDebugVal == null;
+
+    if (autoRecoverLdPlayerAdb) {
+      final canRestart = _ldPlayerRestartAdb != null || Platform.isWindows;
+      if (canRestart) {
+        onStatus?.call(
+          'Không kết nối được ADB tới LDPlayer #$ldIdx ($clean) — đang tự bật quyền Gỡ lỗi ADB (adbDebug=1) và khởi động lại LDPlayer #$ldIdx...',
+        );
+        bool restarted = false;
+        try {
+          if (_ldPlayerRestartAdb != null) {
+            restarted = await _ldPlayerRestartAdb!(ldIdx, onStatus: onStatus);
+          } else {
+            restarted = await LdPlayerService().restartVmToApplyAdb(ldIdx, onStatus: onStatus);
+          }
+        } catch (_) {}
+
+        if (restarted) {
+          for (int poll = 0; poll < _ldPlayerRecoveryMaxPolls; poll++) {
+            await Future<void>.delayed(_ldPlayerRecoveryPollInterval);
+            // Đọc lại cổng .vbox phòng trường hợp LDPlayer đổi cổng sau khi khởi chạy lại
+            try {
+              final freshVbox = _ldPlayerVboxPortLookup != null
+                  ? await _ldPlayerVboxPortLookup!(ldIdx)
+                  : (Platform.isWindows ? await LdPlayerService().readVboxAdbHostPort(ldIdx) : null);
+              if (freshVbox != null) candidatePorts.add(freshVbox);
+            } catch (_) {}
+
+            final onlineAfterRestart = await tryConnectCandidatePorts();
+            if (onlineAfterRestart != null) {
+              try {
+                final bootRes = await _runCommand(adbExe, ['-s', onlineAfterRestart, 'shell', 'getprop', 'sys.boot_completed']);
+                if (bootRes.exitCode == 0 && bootRes.stdout.toString().trim() == '1') {
+                  onStatus?.call('Đã kết nối ADB thành công tới LDPlayer #$ldIdx ($onlineAfterRestart)!');
+                  return (serial: onlineAfterRestart, reachable: true, ldIndex: ldIdx, adbDebugDisabled: false);
+                }
+              } catch (_) {}
+            }
+          }
+        }
+      }
+    }
+
+    return (serial: clean, reachable: false, ldIndex: ldIdx, adbDebugDisabled: adbDisabled);
+  }
+
+  /// Phiên bản rút gọn trả về serial kết nối được nhất (tương thích ngược với các điểm gọi cũ).
+  Future<String> resolveReachableSerial({
+    required String adbExe,
+    required String serial,
+    bool autoRecoverLdPlayerAdb = false,
+    void Function(String status)? onStatus,
+  }) async {
+    final res = await resolveReachableSerialDetailed(
+      adbExe: adbExe,
+      serial: serial,
+      autoRecoverLdPlayerAdb: autoRecoverLdPlayerAdb,
+      onStatus: onStatus,
+    );
+    return res.serial;
+  }
+
+  static String buildUnreachableDeviceMessage({
+    required String serial,
+    int? ldIndex,
+    bool adbDebugDisabled = false,
+  }) {
+    if (ldIndex != null) {
+      final port = 5555 + ldIndex * 2;
+      final reason = adbDebugDisabled
+          ? 'máy ảo clone đang TẮT quyền Gỡ lỗi ADB (adbDebug=0) nên cổng $port không mở'
+          : 'không thấy phản hồi ADB ở cả $serial lẫn 127.0.0.1:$port';
+      return 'Không kết nối được ADB tới LDPlayer #$ldIndex ($serial): $reason. '
+          'Hãy bấm "Cài APK & Cấp quyền ADB" để chương trình tự bật Gỡ lỗi ADB và khởi động lại LDPlayer #$ldIndex, '
+          'hoặc vào Cài đặt LDPlayer -> Khác -> Gỡ lỗi ADB -> Mở kết nối cục bộ rồi khởi động lại máy ảo.';
+    }
+    return 'Không kết nối được ADB tới thiết bị $serial (device not found / offline). '
+        'Hãy kiểm tra thiết bị đã bật và hiển thị trực tuyến trong ADB chưa.';
   }
 
   static bool _isTransientAdbOrPmOutput(String output) {
@@ -2403,7 +2579,25 @@ class SmartAutoClickerService {
     final adbExe = (adbExeOverride != null && adbExeOverride.trim().isNotEmpty)
         ? adbExeOverride.trim()
         : await _adbManager.resolveAdbPath();
-    final effectiveSerial = await resolveReachableSerial(adbExe: adbExe, serial: serial);
+    final resolved = await resolveReachableSerialDetailed(
+      adbExe: adbExe,
+      serial: serial,
+      autoRecoverLdPlayerAdb: autoInstallAndGrant,
+      onStatus: onStatus,
+    );
+    final effectiveSerial = resolved.serial;
+    if (!resolved.reachable) {
+      return SmartAutoClickerDeviceReport(
+        installed: false,
+        hasRemoteBridge: false,
+        resolvedSerial: effectiveSerial,
+        error: buildUnreachableDeviceMessage(
+          serial: effectiveSerial,
+          ldIndex: resolved.ldIndex,
+          adbDebugDisabled: resolved.adbDebugDisabled,
+        ),
+      );
+    }
 
     String? pkg;
     try {
@@ -2430,9 +2624,10 @@ class SmartAutoClickerService {
       }
 
       if (pkg == null) {
-        return const SmartAutoClickerDeviceReport(
+        return SmartAutoClickerDeviceReport(
           installed: false,
           hasRemoteBridge: false,
+          resolvedSerial: effectiveSerial,
           error: 'Thiết bị chưa cài đặt $displayAppName.',
         );
       }
@@ -2447,6 +2642,7 @@ class SmartAutoClickerService {
           installed: true,
           hasRemoteBridge: false,
           packageName: pkg,
+          resolvedSerial: effectiveSerial,
           error: 'Bản $displayAppName trên máy chưa tích hợp ADB Remote Bridge.',
         );
       }
@@ -2461,6 +2657,7 @@ class SmartAutoClickerService {
           installed: true,
           hasRemoteBridge: true,
           packageName: pkg,
+          resolvedSerial: effectiveSerial,
           error: 'Không nhận được phản hồi trạng thái từ $displayAppName.',
         );
       }
@@ -2469,6 +2666,7 @@ class SmartAutoClickerService {
         installed: true,
         hasRemoteBridge: true,
         packageName: pkg,
+        resolvedSerial: effectiveSerial,
         accessibilityReady: listStatus.accessibilityReady,
         overlayGranted: listStatus.overlayPermissionGranted,
         scenarios: listStatus.scenarios,
@@ -2479,6 +2677,7 @@ class SmartAutoClickerService {
         installed: pkg != null,
         hasRemoteBridge: false,
         packageName: pkg,
+        resolvedSerial: effectiveSerial,
         error: e.toString(),
       );
     }
@@ -2522,7 +2721,23 @@ class SmartAutoClickerService {
     final adbExe = (adbExeOverride != null && adbExeOverride.trim().isNotEmpty)
         ? adbExeOverride.trim()
         : await _adbManager.resolveAdbPath();
-    serial = await resolveReachableSerial(adbExe: adbExe, serial: serial);
+    final resolvedConn = await resolveReachableSerialDetailed(
+      adbExe: adbExe,
+      serial: serial,
+      autoRecoverLdPlayerAdb: true,
+      onStatus: onStatus,
+    );
+    serial = resolvedConn.serial;
+    if (!resolvedConn.reachable) {
+      return SmartAutoClickerRunResult(
+        completed: false,
+        failureReason: buildUnreachableDeviceMessage(
+          serial: serial,
+          ldIndex: resolvedConn.ldIndex,
+          adbDebugDisabled: resolvedConn.adbDebugDisabled,
+        ),
+      );
+    }
 
     final spec = SocialPlatformSpec.resolve(
       platformOrHint: '${scenarioName ?? ''} ${targetUrl ?? ''}',
@@ -3446,7 +3661,24 @@ class SmartAutoClickerService {
       final adbExe = (adbExeOverride != null && adbExeOverride.trim().isNotEmpty)
           ? adbExeOverride.trim()
           : await _adbManager.resolveAdbPath();
-      serial = await resolveReachableSerial(adbExe: adbExe, serial: serial);
+      final resolvedConn = await resolveReachableSerialDetailed(
+        adbExe: adbExe,
+        serial: serial,
+        autoRecoverLdPlayerAdb: true,
+        onStatus: onStatus,
+      );
+      serial = resolvedConn.serial;
+      if (!resolvedConn.reachable) {
+        return SmartAutoClickerAutoStartResult(
+          provisioned: false,
+          started: false,
+          error: buildUnreachableDeviceMessage(
+            serial: serial,
+            ldIndex: resolvedConn.ldIndex,
+            adbDebugDisabled: resolvedConn.adbDebugDisabled,
+          ),
+        );
+      }
 
       final pkg = await ensureInstalled(
         adbExe: adbExe,

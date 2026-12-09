@@ -245,6 +245,25 @@ class LdPlayerAdbParser {
     return null;
   }
 
+  /// Trích xuất cổng ADB host thực tế mà VirtualBox của LDPlayer đã ánh xạ tới guest port `5555`
+  /// từ tệp `vms/leidian<index>/leidian<index>.vbox` (ví dụ `<Forwarding name="ADB" ... hostport="5569" guestport="5555"/>`).
+  static int? parseVboxAdbHostPort(String vboxXml) {
+    if (vboxXml.trim().isEmpty) return null;
+    final tagMatches = RegExp(r'<Forwarding\b[^>]*>', caseSensitive: false).allMatches(vboxXml);
+    for (final m in tagMatches) {
+      final tag = m.group(0) ?? '';
+      final guestMatch = RegExp(r'guestport\s*=\s*"(\d+)"', caseSensitive: false).firstMatch(tag);
+      final hostMatch = RegExp(r'hostport\s*=\s*"(\d+)"', caseSensitive: false).firstMatch(tag);
+      if (guestMatch != null && hostMatch != null && guestMatch.group(1) == '5555') {
+        final port = int.tryParse(hostMatch.group(1)!);
+        if (port != null && port > 1024 && port <= 65535) {
+          return port;
+        }
+      }
+    }
+    return null;
+  }
+
   /// Nhãn dự phòng khi chưa tải kịp catalog chi tiết
   static String fallbackDisplayLabelForId(String id) {
     final clean = id.trim();
@@ -1042,37 +1061,122 @@ class LdPlayerService {
     return null;
   }
 
-  /// Tự động đảm bảo giả lập LDPlayer tại `index` đã bật cổng kết nối ADB cục bộ (`adbDebug = 1`)
-  Future<void> ensureAdbEnabledForVm(int index) async {
+  /// Đọc cổng TCP ADB host thực tế từ tệp `vms/leidian<index>/leidian<index>.vbox` (nếu có).
+  Future<int?> readVboxAdbHostPort(int index) async {
     final install = await findInstallation();
-    if (install == null) return;
+    if (install == null) return null;
+
+    final candidateVboxPaths = <String>[];
+    final primaryVms = install.primaryVmsDir;
+    if (primaryVms != null) {
+      candidateVboxPaths.add(p.join(primaryVms.path, 'leidian$index', 'leidian$index.vbox'));
+      candidateVboxPaths.add(p.join(primaryVms.path, 'leidian$index', 'leidian$index.vbox-prev'));
+    }
+    candidateVboxPaths.add(p.join(install.installDir, 'vms', 'leidian$index', 'leidian$index.vbox'));
+
+    for (final vboxPath in candidateVboxPaths) {
+      try {
+        final file = File(vboxPath);
+        if (!file.existsSync()) continue;
+        final content = utf8.decode(file.readAsBytesSync(), allowMalformed: true);
+        final port = LdPlayerAdbParser.parseVboxAdbHostPort(content);
+        if (port != null) return port;
+      } catch (_) {}
+    }
+    return null;
+  }
+
+  /// Đọc tươi giá trị `basicSettings.adbDebug` từ file `leidian<index>.config` trên đĩa (0 = tắt, 1 = local, 2 = remote).
+  Future<int?> readFreshAdbDebugSetting(int index) async {
+    final install = await findInstallation();
+    if (install == null) return null;
+    final configs = loadVmConfigs(install);
+    return configs[index]?.adbDebug;
+  }
+
+  /// Tự động đảm bảo giả lập LDPlayer tại `index` đã bật cổng kết nối ADB cục bộ (`adbDebug = 1`).
+  /// Trả về `true` nếu vừa phải sửa `adbDebug` từ tắt (0/trống) sang bật (1).
+  Future<bool> ensureAdbEnabledForVm(int index) async {
+    final install = await findInstallation();
+    if (install == null) return false;
 
     final configs = loadVmConfigs(install);
     final cfg = configs[index];
-    if (cfg != null && (cfg.adbDebug == null || cfg.adbDebug == 0)) {
-      if (cfg.configFilePath != null) {
-        try {
-          final file = File(cfg.configFilePath!);
-          if (file.existsSync()) {
-            final raw = utf8.decode(file.readAsBytesSync(), allowMalformed: true);
-            final decoded = jsonDecode(raw);
-            if (decoded is Map<String, dynamic>) {
-              decoded['basicSettings.adbDebug'] = 1;
-              file.writeAsStringSync(const JsonEncoder.withIndent('    ').convert(decoded));
-            }
-          }
-        } catch (_) {}
+    final currentAdbDebug = cfg?.adbDebug;
+    final needsEnable = currentAdbDebug == null || currentAdbDebug == 0;
+    if (!needsEnable) return false;
+
+    String? targetConfigPath = cfg?.configFilePath;
+    if (targetConfigPath == null) {
+      for (final dir in install.candidateConfigDirs) {
+        if (dir.existsSync()) {
+          targetConfigPath = p.join(dir.path, 'leidian$index.config');
+          break;
+        }
       }
+    }
+
+    if (targetConfigPath != null) {
       try {
-        await Process.run(
-          install.consolePath,
-          ['modify', '--index', index.toString(), '--adb', '1'],
-          workingDirectory: install.installDir,
-          stdoutEncoding: null,
-          stderrEncoding: null,
-        ).timeout(const Duration(seconds: 3));
+        final file = File(targetConfigPath);
+        Map<String, dynamic> decoded = <String, dynamic>{};
+        if (file.existsSync()) {
+          final raw = utf8.decode(file.readAsBytesSync(), allowMalformed: true);
+          final parsed = jsonDecode(raw);
+          if (parsed is Map<String, dynamic>) {
+            decoded = parsed;
+          }
+        }
+        decoded['basicSettings.adbDebug'] = 1;
+        file.writeAsStringSync(const JsonEncoder.withIndent('    ').convert(decoded));
       } catch (_) {}
     }
+
+    try {
+      await Process.run(
+        install.consolePath,
+        ['modify', '--index', index.toString(), '--adb', '1'],
+        workingDirectory: install.installDir,
+        stdoutEncoding: null,
+        stderrEncoding: null,
+      ).timeout(const Duration(seconds: 3));
+    } catch (_) {}
+
+    return true;
+  }
+
+  /// Khởi động lại (hoặc bật mới) LDPlayer `#index` để áp dụng `basicSettings.adbDebug = 1`.
+  /// Lưu ý sống còn trên LDPlayer 9: khi VM đang chạy bị tắt, LDPlayer sẽ ghi đè config cũ trong RAM ra file `.config`,
+  /// nên PHẢI ghi `basicSettings.adbDebug = 1` SAU KHI VM tắt hoàn toàn rồi mới `launch`.
+  Future<bool> restartVmToApplyAdb(
+    int index, {
+    void Function(String status)? onStatus,
+  }) async {
+    final install = await findInstallation();
+    if (install == null) return false;
+
+    final liveBefore = await queryLiveInstancesFromConsole();
+    final isCurrentlyRunning = liveBefore?.any((vm) => vm.index == index && vm.isRunning) ?? false;
+
+    if (isCurrentlyRunning) {
+      onStatus?.call('Đang tắt tạm LDPlayer #$index để kích hoạt cổng gỡ lỗi ADB...');
+      await quitVm(index);
+
+      // Chờ VM thực sự dừng hẳn (tối đa 14 giây) để tránh LDPlayer ghi đè lại `adbDebug = 0` khi đang shutdown
+      for (int i = 0; i < 14; i++) {
+        await Future<void>.delayed(const Duration(seconds: 1));
+        final liveCheck = await queryLiveInstancesFromConsole();
+        if (liveCheck != null && !liveCheck.any((vm) => vm.index == index && vm.isRunning)) {
+          break;
+        }
+      }
+      await Future<void>.delayed(const Duration(milliseconds: 600));
+    }
+
+    // Ghi `basicSettings.adbDebug = 1` lúc VM đã tắt hoàn toàn rồi khởi chạy lại
+    await ensureAdbEnabledForVm(index);
+    onStatus?.call('Đã bật Gỡ lỗi ADB (adbDebug=1) — đang khởi chạy lại LDPlayer #$index...');
+    return launchVm(index);
   }
 
   /// Khởi chạy một giả lập LDPlayer theo `index` nếu chưa chạy

@@ -3551,9 +3551,10 @@ for root, _, files in os.walk(target_dir):
     String? resolvedSerial;
     int? ldIndex;
 
-    Future<String?> findOnlineLdPlayerSerial(int idx) async {
+    Future<String?> findOnlineLdPlayerSerial(int idx, {int? extraHostPort}) async {
       final emuSerial = LdPlayerAdbParser.ldPlayerEmulatorSerial(idx);
       final tcpSerial = LdPlayerAdbParser.ldPlayerTcpSerial(idx);
+      final extraTcp = extraHostPort != null ? '127.0.0.1:$extraHostPort' : null;
       try {
         final devRes = await Process.run(
           adbBin,
@@ -3567,7 +3568,9 @@ for root, _, files in os.walk(target_dir):
               : devRes.stdout.toString();
           final records = LdPlayerAdbParser.parseAdbDevicesLongOutput(rawOut);
           for (final rec in records) {
-            if (rec.matchesSerial(emuSerial) || rec.matchesSerial(tcpSerial)) {
+            if (rec.matchesSerial(emuSerial) ||
+                rec.matchesSerial(tcpSerial) ||
+                (extraTcp != null && rec.matchesSerial(extraTcp))) {
               return rec.serial;
             }
           }
@@ -3677,25 +3680,39 @@ for root, _, files in os.walk(target_dir):
       }
       final targetLdIdx = ldIndex;
 
-      // 1. Kiểm tra xem giả lập LDPlayer này đã chạy sẵn trong Android Studio ADB chưa
-      resolvedSerial = await findOnlineLdPlayerSerial(targetLdIdx);
+      final vboxPort = await LdPlayerService().readVboxAdbHostPort(targetLdIdx);
 
-      // Nếu chưa thấy trên ADB, thử chủ động connect cổng TCP ADB của LDPlayer nhanh
+      // 1. Kiểm tra xem giả lập LDPlayer này đã chạy sẵn trong Android Studio ADB chưa
+      resolvedSerial = await findOnlineLdPlayerSerial(targetLdIdx, extraHostPort: vboxPort);
+
+      // Nếu chưa thấy trên ADB, thử chủ động connect cổng TCP ADB của LDPlayer nhanh (kể cả cổng custom trong .vbox)
       if (resolvedSerial == null) {
-        try {
-          await Process.run(
-            adbBin,
-            ['connect', LdPlayerAdbParser.ldPlayerTcpSerial(targetLdIdx)],
-            stdoutEncoding: null,
-            stderrEncoding: null,
-          ).timeout(const Duration(milliseconds: 1200));
-        } catch (_) {}
-        resolvedSerial = await findOnlineLdPlayerSerial(targetLdIdx);
+        final portsToTry = <String>{
+          LdPlayerAdbParser.ldPlayerTcpSerial(targetLdIdx),
+          if (vboxPort != null) '127.0.0.1:$vboxPort',
+        };
+        for (final tcpTarget in portsToTry) {
+          try {
+            await Process.run(
+              adbBin,
+              ['connect', tcpTarget],
+              stdoutEncoding: null,
+              stderrEncoding: null,
+            ).timeout(const Duration(milliseconds: 1200));
+          } catch (_) {}
+        }
+        resolvedSerial = await findOnlineLdPlayerSerial(targetLdIdx, extraHostPort: vboxPort);
       }
 
-      // 2. Nếu chưa chạy, gọi ldconsole.exe launch --index <targetLdIdx> để bật LDPlayer và chờ boot -> bật Người dẫn đường trước
+      // 2. Nếu chưa thấy trên ADB: kiểm tra xem LDPlayer #$targetLdIdx có đang mở sẵn với `adbDebug = 0` (lỗi hay gặp khi clone) không.
+      // Nếu đang mở mà không có cổng ADB -> tự bật `adbDebug = 1` sau khi tắt tạm rồi khởi động lại; ngược lại thì `launchVm`.
       if (resolvedSerial == null) {
-        final launched = await LdPlayerService().launchVm(targetLdIdx);
+        final liveVms = await LdPlayerService().queryLiveInstancesFromConsole();
+        final alreadyRunningWithoutAdb =
+            liveVms?.any((vm) => vm.index == targetLdIdx && vm.isRunning) ?? false;
+        final launched = alreadyRunningWithoutAdb
+            ? await LdPlayerService().restartVmToApplyAdb(targetLdIdx)
+            : await LdPlayerService().launchVm(targetLdIdx);
         if (!launched) {
           throw Exception(
             'Giả lập LDPlayer #$targetLdIdx chưa bật và không tìm thấy công cụ ldconsole.exe để khởi chạy tự động. '

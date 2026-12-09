@@ -5,6 +5,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:image/image.dart' as img;
 import 'package:path/path.dart' as p;
 import 'package:agent_mxh_auto/core/services/database_service.dart';
+import 'package:agent_mxh_auto/core/services/ldplayer_adb_discovery.dart';
 import 'package:agent_mxh_auto/core/services/smart_autoclicker_service.dart';
 import 'package:agent_mxh_auto/core/services/smart_scenario_builder_service.dart';
 import 'package:agent_mxh_auto/models/persona_profile_model.dart';
@@ -1873,6 +1874,189 @@ void main() {
       expect(cmds.any((c) => c.contains('push') && c.contains('/data/local/tmp/nguoi_dan_duong_install.apk')), isTrue);
       expect(cmds.any((c) => c.contains('pm install -r -d -g /data/local/tmp/nguoi_dan_duong_install.apk')), isTrue);
       expect(cmds.any((c) => c.contains('rm -f /data/local/tmp/nguoi_dan_duong_install.apk')), isTrue);
+    });
+
+    test('LDPlayer clone #7 (emulator-5568 not found khi adb devices rỗng): chủ động adb connect 127.0.0.1:5569 + đọc cổng .vbox thành công', () async {
+      // Kiểm chứng parser cổng hostport từ tệp .vbox VirtualBox của LDPlayer
+      const sampleVbox = '''
+<NAT>
+  <Forwarding name="ADB" proto="1" hostip="127.0.0.1" hostport="5569" guestport="5555"/>
+  <Forwarding name="WEB" proto="1" hostport="8080" guestport="80"/>
+</NAT>
+''';
+      expect(LdPlayerAdbParser.parseVboxAdbHostPort(sampleVbox), 5569);
+
+      bool tcpConnected = false;
+      String lastReqId = '';
+      final cmds = <String>[];
+
+      final service = SmartAutoClickerService(
+        ldPlayerVboxPortLookup: (idx) async => idx == 7 ? 5569 : null,
+        commandRunner: (exe, args) async {
+          final joined = args.join(' ');
+          cmds.add(joined);
+          final reqIdx = args.indexOf('request_id');
+          if (reqIdx != -1 && reqIdx + 1 < args.length) {
+            lastReqId = args[reqIdx + 1];
+          }
+          if (joined == 'devices') {
+            // Ban đầu RỖNG hoàn toàn (y hệt lúc adb.exe báo device 'emulator-5568' not found!)
+            return ProcessResult(
+              0,
+              0,
+              tcpConnected
+                  ? 'List of devices attached\n127.0.0.1:5569\tdevice\n'
+                  : 'List of devices attached\n\n',
+              '',
+            );
+          }
+          if (joined == 'connect 127.0.0.1:5569') {
+            tcpConnected = true;
+            return ProcessResult(0, 0, 'connected to 127.0.0.1:5569\n', '');
+          }
+          if (args.length >= 2 && args[1] == 'emulator-5568') {
+            return ProcessResult(0, 1, '', "adb.exe: device 'emulator-5568' not found");
+          }
+          if (joined.contains('pm list packages com.buzbuz.smartautoclicker')) {
+            return ProcessResult(0, 0, 'package:com.buzbuz.smartautoclicker.debug\n', '');
+          }
+          if (joined.contains('dumpsys package com.buzbuz.smartautoclicker.debug')) {
+            return ProcessResult(
+              0,
+              0,
+              'versionCode=1050000\ncom.buzbuz.smartautoclicker.debug/com.buzbuz.smartautoclicker.remote.RemoteControlReceiver\n',
+              '',
+            );
+          }
+          if (joined.contains('remote_status.json')) {
+            return ProcessResult(
+              0,
+              0,
+              jsonEncode({
+                'ok': true,
+                'requestId': lastReqId,
+                'action': 'LIST_SCENARIOS',
+                'lastAction': 'LIST_SCENARIOS',
+                'packageName': 'com.buzbuz.smartautoclicker.debug',
+                'accessibilityReady': true,
+                'overlayPermissionGranted': true,
+                'scenarios': [],
+              }),
+              '',
+            );
+          }
+          return ProcessResult(0, 0, '', '');
+        },
+      );
+
+      final report = await service.inspectDevice(
+        serial: 'emulator-5568',
+        adbExeOverride: 'adb',
+        autoInstallAndGrant: false,
+      );
+
+      expect(report.installed, isTrue);
+      expect(report.hasRemoteBridge, isTrue);
+      expect(report.resolvedSerial, '127.0.0.1:5569');
+      expect(report.error, isNull);
+      expect(cmds.contains('connect 127.0.0.1:5569'), isTrue);
+    });
+
+    test('LDPlayer clone #7 đang tắt Gỡ lỗi ADB (adbDebug=0): quét thường báo đúng nguyên nhân ADB (không báo nhầm chưa cài); bấm Cài & Cấp quyền tự bật ADB + restart thành công', () async {
+      bool vmRestartedWithAdb = false;
+      bool tcpConnected = false;
+      String lastReqId = '';
+
+      final service = SmartAutoClickerService(
+        ldPlayerVboxPortLookup: (idx) async => 5569,
+        ldPlayerAdbDebugLookup: (idx) async => vmRestartedWithAdb ? 1 : 0,
+        ldPlayerRestartAdb: (idx, {onStatus}) async {
+          expect(idx, 7);
+          vmRestartedWithAdb = true;
+          return true;
+        },
+        ldPlayerRecoveryPollInterval: const Duration(milliseconds: 5),
+        ldPlayerRecoveryMaxPolls: 5,
+        commandRunner: (exe, args) async {
+          final joined = args.join(' ');
+          final reqIdx = args.indexOf('request_id');
+          if (reqIdx != -1 && reqIdx + 1 < args.length) {
+            lastReqId = args[reqIdx + 1];
+          }
+          if (joined == 'devices') {
+            return ProcessResult(
+              0,
+              0,
+              tcpConnected
+                  ? 'List of devices attached\n127.0.0.1:5569\tdevice\n'
+                  : 'List of devices attached\n\n',
+              '',
+            );
+          }
+          if (joined == 'connect 127.0.0.1:5569') {
+            if (vmRestartedWithAdb) {
+              tcpConnected = true;
+              return ProcessResult(0, 0, 'connected to 127.0.0.1:5569\n', '');
+            }
+            return ProcessResult(0, 0, 'cannot connect to 127.0.0.1:5569: Connection refused\n', '');
+          }
+          if (joined.contains('getprop sys.boot_completed')) {
+            return ProcessResult(0, 0, '1\n', '');
+          }
+          if (joined.contains('pm list packages com.buzbuz.smartautoclicker')) {
+            return ProcessResult(0, 0, 'package:com.buzbuz.smartautoclicker.debug\n', '');
+          }
+          if (joined.contains('dumpsys package com.buzbuz.smartautoclicker.debug')) {
+            return ProcessResult(
+              0,
+              0,
+              'versionCode=1050000\ncom.buzbuz.smartautoclicker.debug/com.buzbuz.smartautoclicker.remote.RemoteControlReceiver\n',
+              '',
+            );
+          }
+          if (joined.contains('remote_status.json')) {
+            return ProcessResult(
+              0,
+              0,
+              jsonEncode({
+                'ok': true,
+                'requestId': lastReqId,
+                'action': 'LIST_SCENARIOS',
+                'lastAction': 'LIST_SCENARIOS',
+                'packageName': 'com.buzbuz.smartautoclicker.debug',
+                'accessibilityReady': true,
+                'overlayPermissionGranted': true,
+                'scenarios': [],
+              }),
+              '',
+            );
+          }
+          return ProcessResult(0, 0, '', '');
+        },
+      );
+
+      // 1. Quét thụ động (khi mới mở dialog): báo rõ lỗi ADB bị tắt, KHÔNG báo nhầm "Thiết bị chưa cài đặt Người dẫn đường."
+      final passiveReport = await service.inspectDevice(
+        serial: 'emulator-5568',
+        adbExeOverride: 'adb',
+        autoInstallAndGrant: false,
+      );
+      expect(passiveReport.error, isNotNull);
+      expect(passiveReport.error, contains('adbDebug=0'));
+      expect(passiveReport.error, isNot(contains('Thiết bị chưa cài đặt')));
+      expect(vmRestartedWithAdb, isFalse);
+
+      // 2. Bấm "Cài APK & Cấp quyền ADB": tự bật adbDebug=1 + khởi động lại LDPlayer #7 -> kết nối 127.0.0.1:5569 -> nhận diện bản cài sẵn thành công!
+      final activeReport = await service.inspectDevice(
+        serial: 'emulator-5568',
+        adbExeOverride: 'adb',
+        autoInstallAndGrant: true,
+      );
+      expect(vmRestartedWithAdb, isTrue);
+      expect(activeReport.installed, isTrue);
+      expect(activeReport.hasRemoteBridge, isTrue);
+      expect(activeReport.resolvedSerial, '127.0.0.1:5569');
+      expect(activeReport.error, isNull);
     });
   });
 }

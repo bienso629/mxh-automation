@@ -83,6 +83,7 @@ class _SmartAutoClickerDeviceDialogState extends State<_SmartAutoClickerDeviceDi
   int _activeTab = 0; // 0: Thiết bị & Tự học | 1: Kho đã học | 2: Nhật ký
   bool _isBusy = true;
   String _busyMessage = 'Đang kiểm tra Người dẫn đường trên thiết bị...';
+  late String _activeSerial;
   String? _resolvedApkPath;
   SmartAutoClickerDeviceReport? _report;
 
@@ -97,6 +98,7 @@ class _SmartAutoClickerDeviceDialogState extends State<_SmartAutoClickerDeviceDi
   @override
   void initState() {
     super.initState();
+    _activeSerial = widget.serial;
     _refreshAll(autoSetup: false);
   }
 
@@ -124,12 +126,12 @@ class _SmartAutoClickerDeviceDialogState extends State<_SmartAutoClickerDeviceDi
     setState(() {
       _isBusy = true;
       _busyMessage = autoSetup
-          ? 'Đang cài đặt APK & tự cấp quyền ADB...'
-          : 'Đang kiểm tra trạng thái và quét kịch bản trên ${widget.serial}...';
+          ? 'Đang kiểm tra kết nối ADB, cài APK & tự cấp quyền...'
+          : 'Đang kiểm tra trạng thái và quét kịch bản trên $_activeSerial...';
     });
 
     final report = await _service.inspectDevice(
-      serial: widget.serial,
+      serial: _activeSerial,
       autoInstallAndGrant: autoSetup,
       onStatus: (msg) {
         if (mounted) setState(() => _busyMessage = msg);
@@ -144,6 +146,9 @@ class _SmartAutoClickerDeviceDialogState extends State<_SmartAutoClickerDeviceDi
 
     if (!mounted) return;
     setState(() {
+      if (report.resolvedSerial != null && report.resolvedSerial!.trim().isNotEmpty) {
+        _activeSerial = report.resolvedSerial!.trim();
+      }
       _resolvedApkPath = apkPath;
       _report = report;
       _knowledgeList = knowledge;
@@ -174,11 +179,11 @@ class _SmartAutoClickerDeviceDialogState extends State<_SmartAutoClickerDeviceDi
 
     setState(() {
       _isBusy = true;
-      _busyMessage = 'Đang tự mở $platform và học giao diện trên ${widget.serial}...';
+      _busyMessage = 'Đang tự mở $platform và học giao diện trên $_activeSerial...';
     });
 
     final res = await _builderService.learnAndBuildScenario(
-      serial: widget.serial,
+      serial: _activeSerial,
       platform: platform,
       explicitPackage: explicitPkg.isNotEmpty ? explicitPkg : null,
       customScenarioName: customName.isNotEmpty ? customName : null,
@@ -219,7 +224,7 @@ class _SmartAutoClickerDeviceDialogState extends State<_SmartAutoClickerDeviceDi
       final adbExe = await _service.resolveAdbExecutable();
       final status = await _service.pushAndImportBackup(
         adbExe: adbExe,
-        serial: widget.serial,
+        serial: _activeSerial,
         packageName: pkg,
         localZipPath: zipPath,
         onStatus: (msg) {
@@ -228,7 +233,7 @@ class _SmartAutoClickerDeviceDialogState extends State<_SmartAutoClickerDeviceDi
       );
       if (!mounted) return;
       if (status != null && status.ok) {
-        AppToast.success(context, 'Đã nạp thành công ${status.successCount} kịch bản lên ${widget.serial}!');
+        AppToast.success(context, 'Đã nạp thành công ${status.successCount} kịch bản lên $_activeSerial!');
       } else {
         AppToast.error(context, 'Nạp kịch bản thất bại: ${status?.error ?? 'Không phản hồi'}');
       }
@@ -250,7 +255,7 @@ class _SmartAutoClickerDeviceDialogState extends State<_SmartAutoClickerDeviceDi
       final adbExe = await _service.resolveAdbExecutable();
       final status = await _service.startScenario(
         adbExe: adbExe,
-        serial: widget.serial,
+        serial: _activeSerial,
         packageName: pkg,
         scenarioId: scenario.id,
         scenarioName: scenario.name,
@@ -262,7 +267,7 @@ class _SmartAutoClickerDeviceDialogState extends State<_SmartAutoClickerDeviceDi
       if (status != null && status.ok) {
         verified = await _service.waitForScenarioRunning(
           adbExe: adbExe,
-          serial: widget.serial,
+          serial: _activeSerial,
           packageName: pkg,
           initialStatus: status,
           scenarioType: scenario.type,
@@ -270,7 +275,7 @@ class _SmartAutoClickerDeviceDialogState extends State<_SmartAutoClickerDeviceDi
       }
       if (!mounted) return;
       if (SmartAutoClickerService.isScenarioConfirmedRunning(verified, scenarioType: scenario.type)) {
-        AppToast.success(context, 'Đã xác nhận Người dẫn đường đang chạy "${scenario.name}" trên ${widget.serial} (tự dừng sau 30s).');
+        AppToast.success(context, 'Đã xác nhận Người dẫn đường đang chạy "${scenario.name}" trên $_activeSerial (tự dừng sau 30s).');
       } else {
         AppToast.error(
           context,
@@ -289,11 +294,11 @@ class _SmartAutoClickerDeviceDialogState extends State<_SmartAutoClickerDeviceDi
     if (pkg == null) return;
     setState(() {
       _isBusy = true;
-      _busyMessage = 'Đang dừng kịch bản trên ${widget.serial}...';
+      _busyMessage = 'Đang dừng kịch bản trên $_activeSerial...';
     });
     try {
       final adbExe = await _service.resolveAdbExecutable();
-      await _service.stopScenario(adbExe: adbExe, serial: widget.serial, packageName: pkg);
+      await _service.stopScenario(adbExe: adbExe, serial: _activeSerial, packageName: pkg);
       if (mounted) AppToast.info(context, 'Đã gửi lệnh dừng Người dẫn đường.');
     } catch (e) {
       if (mounted) AppToast.error(context, 'Lỗi dừng kịch bản: $e');
@@ -386,7 +391,7 @@ class _SmartAutoClickerDeviceDialogState extends State<_SmartAutoClickerDeviceDi
                   const Icon(Icons.phone_android_rounded, size: 14, color: AppColors.primaryLight),
                   const SizedBox(width: 6),
                   Text(
-                    'ADB Serial: ${widget.serial}',
+                    'ADB Serial: $_activeSerial',
                     style: const TextStyle(fontSize: 12, fontFamily: 'monospace', color: AppColors.textWhite),
                   ),
                   const Spacer(),
