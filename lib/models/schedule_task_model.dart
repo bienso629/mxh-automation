@@ -1,7 +1,9 @@
+import 'dart:convert';
+
 class ScheduleTaskModel {
   final int? id;
   final String title;
-  final String taskType; // 'channel_engage' | 'like' | 'comment' | 'livestream' | 'post' | 'smart_clicker'
+  final String taskType; // 'channel_engage' | 'like' | 'comment' | 'livestream' | 'post' | 'smart_clicker' | 'auto_reply_comment'
   final String executionMode; // 'browser' | 'device'
   final String targetUrl; // Có thể chứa 1 hoặc nhiều link kênh / tài khoản / bài viết (mỗi dòng 1 mục tiêu)
   final String targetType; // 'channel' | 'post' | 'feed'
@@ -64,7 +66,59 @@ class ScheduleTaskModel {
   }) : createdAt = createdAt ?? DateTime.now();
 
   bool get isSmartClicker => taskType == 'smart_clicker';
+  bool get isAutoReplyComment => taskType == 'auto_reply_comment';
   bool get isContinuousClicker => isSmartClicker && clickerDurationSeconds == 0;
+
+  /// Đóng gói cấu hình Tự động trả lời comment vào `commentContent` dạng JSON gọn (không cần đổi schema bảng).
+  static String encodeAutoReplyConfig({
+    String platform = 'auto',
+    String? prompt,
+    String? templates,
+    String? skipKeywords,
+  }) {
+    final normPlatform = const {'auto', 'facebook', 'tiktok', 'youtube', 'instagram'}
+            .contains(platform.trim().toLowerCase())
+        ? platform.trim().toLowerCase()
+        : 'auto';
+    return jsonEncode({
+      'platform': normPlatform,
+      'prompt': prompt?.trim() ?? '',
+      'templates': templates?.trim() ?? '',
+      'skipKeywords': skipKeywords?.trim() ?? '',
+    });
+  }
+
+  /// Giải mã cấu hình Tự động trả lời comment từ `commentContent`.
+  ({String platform, String prompt, String templates, String skipKeywords}) get autoReplyConfig {
+    final raw = commentContent?.trim() ?? '';
+    if (raw.startsWith('{') && raw.endsWith('}')) {
+      try {
+        final parsed = jsonDecode(raw);
+        if (parsed is Map) {
+          final p = parsed['platform']?.toString().trim().toLowerCase() ?? 'auto';
+          return (
+            platform: const {'auto', 'facebook', 'tiktok', 'youtube', 'instagram'}.contains(p) ? p : 'auto',
+            prompt: parsed['prompt']?.toString().trim() ?? '',
+            templates: parsed['templates']?.toString().trim() ?? '',
+            skipKeywords: parsed['skipKeywords']?.toString().trim() ?? '',
+          );
+        }
+      } catch (_) {}
+    }
+    return (platform: 'auto', prompt: raw, templates: '', skipKeywords: '');
+  }
+
+  String get autoReplyMode => switch (commentStyle.trim().toLowerCase()) {
+        'template' => 'template',
+        'hybrid' => 'hybrid',
+        _ => 'ai',
+      };
+
+  String get autoReplyModeLabel => switch (autoReplyMode) {
+        'template' => 'Mẫu & Từ khóa (0 token)',
+        'hybrid' => 'Kết hợp (Mẫu -> AI)',
+        _ => 'AI ngữ cảnh',
+      };
 
   bool get isChannelEngage =>
       taskType == 'channel_engage' || targetType == 'channel' || targetType == 'feed';
@@ -96,12 +150,18 @@ class ScheduleTaskModel {
         return const ['post'];
       case 'smart_clicker':
         return const ['smart_clicker'];
+      case 'auto_reply_comment':
+        return const ['auto_reply_comment'];
       default:
         return const ['like'];
     }
   }
 
   String get recurrenceLabel => switch (recurrenceRule) {
+        'every_5m' => 'Mỗi 5 phút',
+        'every_15m' => 'Mỗi 15 phút',
+        'every_30m' => 'Mỗi 30 phút',
+        'every_1h' => 'Mỗi 1 giờ',
         'daily' => 'Hàng ngày',
         'every_6h' => 'Mỗi 6 giờ',
         'every_12h' => 'Mỗi 12 giờ',
@@ -118,6 +178,10 @@ class ScheduleTaskModel {
   /// Tính thời điểm chạy kế tiếp nếu lịch trình có bật lặp lại.
   DateTime? computeNextOccurrence(DateTime referenceNow) {
     final Duration? step = switch (recurrenceRule) {
+      'every_5m' => const Duration(minutes: 5),
+      'every_15m' => const Duration(minutes: 15),
+      'every_30m' => const Duration(minutes: 30),
+      'every_1h' => const Duration(hours: 1),
       'every_6h' => const Duration(hours: 6),
       'every_12h' => const Duration(hours: 12),
       'daily' => const Duration(days: 1),
@@ -202,12 +266,24 @@ class ScheduleTaskModel {
     final strategy = (rawStrategy == 'random' || rawStrategy == 'uninteracted') ? rawStrategy : 'latest';
 
     final rawRecurrence = map['recurrence_rule']?.toString().trim().toLowerCase() ?? '';
-    final recurrence = const {'daily', 'every_6h', 'every_12h', 'weekly'}.contains(rawRecurrence)
+    final recurrence = const {
+      'every_5m',
+      'every_15m',
+      'every_30m',
+      'every_1h',
+      'daily',
+      'every_6h',
+      'every_12h',
+      'weekly',
+    }.contains(rawRecurrence)
         ? rawRecurrence
         : 'once';
 
+    final rawTaskType = map['task_type']?.toString() ?? 'like';
     final rawCommentStyle = map['comment_style']?.toString().trim().toLowerCase() ?? '';
-    final commentStyle = rawCommentStyle == 'fixed' ? 'fixed' : 'ai_contextual';
+    final commentStyle = rawTaskType == 'auto_reply_comment'
+        ? (const {'ai', 'template', 'hybrid'}.contains(rawCommentStyle) ? rawCommentStyle : 'ai')
+        : (rawCommentStyle == 'fixed' ? 'fixed' : 'ai_contextual');
 
     return ScheduleTaskModel(
       id: map['id'] as int?,

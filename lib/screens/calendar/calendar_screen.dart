@@ -153,6 +153,17 @@ class _CalendarScreenState extends State<CalendarScreen> {
     String selectionStrategy = editingTask?.selectionStrategy ?? 'latest';
     String recurrenceRule = editingTask?.recurrenceRule ?? 'once';
     String commentStyle = editingTask?.commentStyle ?? 'ai_contextual';
+    final initialAutoReplyCfg = editingTask?.isAutoReplyComment == true
+        ? editingTask!.autoReplyConfig
+        : (platform: 'auto', prompt: '', templates: '', skipKeywords: '');
+    String autoReplyMode = editingTask?.isAutoReplyComment == true ? editingTask!.autoReplyMode : 'ai';
+    String autoReplyPlatform = initialAutoReplyCfg.platform;
+    final autoReplyPromptCtrl = TextEditingController(text: initialAutoReplyCfg.prompt);
+    final autoReplyTemplatesCtrl = TextEditingController(text: initialAutoReplyCfg.templates);
+    final autoReplySkipKwCtrl = TextEditingController(text: initialAutoReplyCfg.skipKeywords);
+    final autoReplyMaxCtrl = TextEditingController(
+      text: '${editingTask?.isAutoReplyComment == true ? editingTask!.maxItems : 5}',
+    );
 
     // Tổ hợp hành động dành riêng cho chế độ Người dẫn đường
     final smartClickerActions = <String>{
@@ -317,6 +328,18 @@ class _CalendarScreenState extends State<CalendarScreen> {
                             executionMode = 'device';
                           }),
                         ),
+                        _buildQuickPresetChip(
+                          label: 'Tự động trả lời comment',
+                          icon: Icons.quickreply_rounded,
+                          onTap: () => setDialogState(() {
+                            taskType = 'auto_reply_comment';
+                            autoReplyMode = 'ai';
+                            recurrenceRule = 'every_15m';
+                            if (autoReplyMaxCtrl.text.trim().isEmpty) {
+                              autoReplyMaxCtrl.text = '5';
+                            }
+                          }),
+                        ),
                       ],
                     ),
                     const SizedBox(height: 12),
@@ -409,6 +432,13 @@ class _CalendarScreenState extends State<CalendarScreen> {
                           });
                         },
                         customIcon: buildNguoiDanDuongIcon(size: 16, borderRadius: 3.5),
+                      ),
+                      _buildTypeRadio(
+                        'auto_reply_comment',
+                        'Tự động trả lời comment',
+                        Icons.quickreply_rounded,
+                        taskType,
+                        (v) => setDialogState(() => taskType = v),
                       ),
                     ],
                   ),
@@ -1158,15 +1188,204 @@ class _CalendarScreenState extends State<CalendarScreen> {
                     const SizedBox(height: 14),
                   ],
 
+                  // Khối cấu hình Tự động trả lời comment trong Lịch Kế Hoạch
+                  if (taskType == 'auto_reply_comment') ...[
+                    Container(
+                      width: double.infinity,
+                      padding: const EdgeInsets.all(12),
+                      decoration: BoxDecoration(
+                        color: AppColors.sidebarBg,
+                        borderRadius: BorderRadius.circular(6),
+                        border: Border.all(color: AppColors.accent.withValues(alpha: 0.45)),
+                      ),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          const Row(
+                            children: [
+                              Icon(Icons.quickreply_rounded, size: 15, color: AppColors.accent),
+                              SizedBox(width: 6),
+                              Expanded(
+                                child: Text(
+                                  'Cấu hình Tự động trả lời comment (chống trùng bằng SQLite)',
+                                  style: TextStyle(fontSize: 12, fontWeight: FontWeight.bold, color: AppColors.textWhite),
+                                ),
+                              ),
+                            ],
+                          ),
+                          const SizedBox(height: 4),
+                          const Text(
+                            'Đến giờ hẹn (hoặc lặp định kỳ), hệ thống tự quét và trả lời bình luận mới cho các nhân vật đã chọn, không trả lời lặp lại cùng 1 bình luận.',
+                            style: TextStyle(fontSize: 10.5, color: AppColors.textDim),
+                          ),
+                          const SizedBox(height: 10),
+                          const Text('Chế độ tạo câu trả lời:', style: TextStyle(fontSize: 11, fontWeight: FontWeight.w600, color: AppColors.textMuted)),
+                          const SizedBox(height: 5),
+                          Wrap(
+                            spacing: 6,
+                            runSpacing: 6,
+                            children: [
+                              for (final m in const [
+                                ('ai', 'AI ngữ cảnh (theo tính cách)', Icons.auto_awesome_rounded),
+                                ('template', 'Mẫu & Từ khóa (0 token)', Icons.format_list_bulleted_rounded),
+                                ('hybrid', 'Kết hợp (Khớp mẫu -> AI)', Icons.merge_type_rounded),
+                              ])
+                                _buildTypeRadio(
+                                  m.$1,
+                                  m.$2,
+                                  m.$3,
+                                  autoReplyMode,
+                                  (v) => setDialogState(() => autoReplyMode = v),
+                                ),
+                            ],
+                          ),
+                          const SizedBox(height: 10),
+                          const Text('Nền tảng ưu tiên:', style: TextStyle(fontSize: 11, fontWeight: FontWeight.w600, color: AppColors.textMuted)),
+                          const SizedBox(height: 5),
+                          Wrap(
+                            spacing: 6,
+                            runSpacing: 6,
+                            children: [
+                              for (final p in const [
+                                ('auto', 'Tự nhận'),
+                                ('facebook', 'Facebook'),
+                                ('tiktok', 'TikTok'),
+                                ('youtube', 'YouTube'),
+                                ('instagram', 'Instagram'),
+                              ])
+                                InkWell(
+                                  onTap: () => setDialogState(() => autoReplyPlatform = p.$1),
+                                  borderRadius: BorderRadius.circular(4),
+                                  child: Container(
+                                    padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 5),
+                                    decoration: BoxDecoration(
+                                      color: autoReplyPlatform == p.$1
+                                          ? AppColors.accent.withValues(alpha: 0.16)
+                                          : AppColors.cardBg,
+                                      borderRadius: BorderRadius.circular(4),
+                                      border: Border.all(
+                                        color: autoReplyPlatform == p.$1 ? AppColors.accent : AppColors.borderDark,
+                                      ),
+                                    ),
+                                    child: Text(
+                                      p.$2,
+                                      style: TextStyle(
+                                        fontSize: 11,
+                                        fontWeight: FontWeight.w600,
+                                        color: autoReplyPlatform == p.$1 ? AppColors.accent : AppColors.textBody,
+                                      ),
+                                    ),
+                                  ),
+                                ),
+                            ],
+                          ),
+                          if (autoReplyMode == 'ai' || autoReplyMode == 'hybrid') ...[
+                            const SizedBox(height: 10),
+                            const Text(
+                              'Kịch bản / Chỉ dẫn trả lời cho AI (giọng điệu, thông tin sản phẩm, cách xưng hô...):',
+                              style: TextStyle(fontSize: 11, fontWeight: FontWeight.w600, color: AppColors.textMuted),
+                            ),
+                            const SizedBox(height: 5),
+                            TextField(
+                              controller: autoReplyPromptCtrl,
+                              minLines: 2,
+                              maxLines: 3,
+                              style: const TextStyle(fontSize: 12, color: AppColors.textWhite),
+                              decoration: const InputDecoration(
+                                contentPadding: EdgeInsets.all(9),
+                                hintText: 'VD: Trả lời tự nhiên, thân thiện, xưng em/anh, khách hỏi giá thì mời nhắn tin trực tiếp...',
+                                hintStyle: TextStyle(fontSize: 11, color: AppColors.textDim),
+                              ),
+                            ),
+                          ],
+                          if (autoReplyMode == 'template' || autoReplyMode == 'hybrid') ...[
+                            const SizedBox(height: 10),
+                            const Text(
+                              'Mẫu câu & Luật từ khóa (mỗi dòng 1 mẫu; cú pháp `từ khóa 1, từ khóa 2 => Câu trả lời`, hỗ trợ `{name}`):',
+                              style: TextStyle(fontSize: 11, fontWeight: FontWeight.w600, color: AppColors.textMuted),
+                            ),
+                            const SizedBox(height: 5),
+                            TextField(
+                              controller: autoReplyTemplatesCtrl,
+                              minLines: 3,
+                              maxLines: 4,
+                              style: const TextStyle(fontSize: 11.5, color: AppColors.textBody),
+                              decoration: const InputDecoration(
+                                contentPadding: EdgeInsets.all(9),
+                                hintText:
+                                    'giá, bao nhiêu, ib => Dạ {name} check inbox giúp em báo giá chi tiết ạ!\nCảm ơn {name} đã quan tâm bài viết!',
+                                hintStyle: TextStyle(fontSize: 10.5, color: AppColors.textDim),
+                              ),
+                            ),
+                          ],
+                          const SizedBox(height: 10),
+                          Row(
+                            children: [
+                              Expanded(
+                                flex: 3,
+                                child: Column(
+                                  crossAxisAlignment: CrossAxisAlignment.start,
+                                  children: [
+                                    const Text('Từ khóa bỏ qua (cách nhau dấu phẩy):', style: TextStyle(fontSize: 10.5, color: AppColors.textMuted)),
+                                    const SizedBox(height: 4),
+                                    SizedBox(
+                                      height: 34,
+                                      child: TextField(
+                                        controller: autoReplySkipKwCtrl,
+                                        style: const TextStyle(fontSize: 11.5, color: AppColors.textWhite),
+                                        decoration: const InputDecoration(
+                                          contentPadding: EdgeInsets.symmetric(horizontal: 9, vertical: 6),
+                                          hintText: 'spam, vay vốn, tuyển cộng tác viên',
+                                          hintStyle: TextStyle(fontSize: 10.5, color: AppColors.textDim),
+                                        ),
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                              const SizedBox(width: 8),
+                              Expanded(
+                                flex: 1,
+                                child: Column(
+                                  crossAxisAlignment: CrossAxisAlignment.start,
+                                  children: [
+                                    const Text('Tối đa / lượt:', style: TextStyle(fontSize: 10.5, color: AppColors.textMuted)),
+                                    const SizedBox(height: 4),
+                                    SizedBox(
+                                      height: 34,
+                                      child: TextField(
+                                        controller: autoReplyMaxCtrl,
+                                        keyboardType: TextInputType.number,
+                                        style: const TextStyle(fontSize: 12, fontFamily: 'monospace', color: AppColors.accent),
+                                        decoration: const InputDecoration(
+                                          contentPadding: EdgeInsets.symmetric(horizontal: 9, vertical: 6),
+                                          hintText: '5',
+                                          suffixText: 'c',
+                                        ),
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                            ],
+                          ),
+                        ],
+                      ),
+                    ),
+                    const SizedBox(height: 14),
+                  ],
+
                   // Đường link mục tiêu (Kênh YouTube / Facebook / TikTok, 1 hoặc nhiều dòng)
                   Text(
-                    taskType == 'smart_clicker'
-                        ? 'Đường dẫn mở app / kênh trước khi chạy kịch bản (tùy chọn):'
-                        : (taskType == 'channel_engage' && targetType == 'channel')
-                            ? 'Link kênh YouTube / tài khoản Facebook / TikTok (có thể nhập nhiều dòng hoặc @handle):'
-                            : (taskType == 'channel_engage' && targetType == 'feed')
-                                ? 'Chọn nền tảng hoặc URL bảng tin cần lướt:'
-                                : 'Đường dẫn bài viết / video / livestream:',
+                    taskType == 'auto_reply_comment'
+                        ? 'Link bài viết / Page / Video cần quét bình luận (mỗi dòng 1 link — để trống sẽ quét trang đang mở):'
+                        : taskType == 'smart_clicker'
+                            ? 'Đường dẫn mở app / kênh trước khi chạy kịch bản (tùy chọn):'
+                            : (taskType == 'channel_engage' && targetType == 'channel')
+                                ? 'Link kênh YouTube / tài khoản Facebook / TikTok (có thể nhập nhiều dòng hoặc @handle):'
+                                : (taskType == 'channel_engage' && targetType == 'feed')
+                                    ? 'Chọn nền tảng hoặc URL bảng tin cần lướt:'
+                                    : 'Đường dẫn bài viết / video / livestream:',
                     style: const TextStyle(fontSize: 12, fontWeight: FontWeight.bold, color: AppColors.textWhite),
                   ),
                   if (taskType == 'channel_engage' && targetType == 'feed') ...[
@@ -1211,14 +1430,16 @@ class _CalendarScreenState extends State<CalendarScreen> {
                   const SizedBox(height: 6),
                   TextField(
                     controller: urlCtrl,
-                    minLines: (taskType == 'channel_engage' && targetType == 'channel') ? 2 : 1,
-                    maxLines: (taskType == 'channel_engage' && targetType == 'channel') ? 4 : 1,
+                    minLines: (taskType == 'auto_reply_comment' || (taskType == 'channel_engage' && targetType == 'channel')) ? 2 : 1,
+                    maxLines: (taskType == 'auto_reply_comment' || (taskType == 'channel_engage' && targetType == 'channel')) ? 4 : 1,
                     style: const TextStyle(fontSize: 12.5, fontFamily: 'monospace', color: AppColors.textWhite),
                     decoration: InputDecoration(
                       contentPadding: const EdgeInsets.symmetric(horizontal: 10, vertical: 9),
-                      hintText: (taskType == 'channel_engage' && targetType == 'channel')
-                          ? 'https://www.youtube.com/@TenKenh\nhttps://www.facebook.com/tenpage\nhttps://www.tiktok.com/@tenuser'
-                          : 'https://www.tiktok.com/@user/video/... hoặc Facebook/YouTube',
+                      hintText: taskType == 'auto_reply_comment'
+                          ? 'https://www.facebook.com/tenpage/posts/...\nhttps://www.tiktok.com/@kenh/video/...'
+                          : (taskType == 'channel_engage' && targetType == 'channel')
+                              ? 'https://www.youtube.com/@TenKenh\nhttps://www.facebook.com/tenpage\nhttps://www.tiktok.com/@tenuser'
+                              : 'https://www.tiktok.com/@user/video/... hoặc Facebook/YouTube',
                       hintStyle: const TextStyle(fontSize: 11.5, color: AppColors.textDim),
                       prefixIcon: const Icon(Icons.link_rounded, size: 17, color: AppColors.textMuted),
                     ),
@@ -1371,9 +1592,13 @@ class _CalendarScreenState extends State<CalendarScreen> {
                     children: [
                       for (final rec in const [
                         ('once', 'Chạy 1 lần', Icons.looks_one_outlined),
-                        ('daily', 'Hàng ngày', Icons.repeat_rounded),
+                        ('every_5m', 'Mỗi 5 phút', Icons.timer_rounded),
+                        ('every_15m', 'Mỗi 15 phút', Icons.timer_outlined),
+                        ('every_30m', 'Mỗi 30 phút', Icons.av_timer_rounded),
+                        ('every_1h', 'Mỗi 1 giờ', Icons.hourglass_bottom_rounded),
                         ('every_6h', 'Mỗi 6 giờ', Icons.update_rounded),
                         ('every_12h', 'Mỗi 12 giờ', Icons.schedule_rounded),
+                        ('daily', 'Hàng ngày', Icons.repeat_rounded),
                         ('weekly', 'Hàng tuần', Icons.date_range_rounded),
                       ])
                         _buildTypeRadio(
@@ -1893,6 +2118,14 @@ class _CalendarScreenState extends State<CalendarScreen> {
                         smartClickerPlatformId,
                       ).join('\n');
                     }
+                  } else if (taskType == 'auto_reply_comment') {
+                    if (autoReplyMode == 'template' && autoReplyTemplatesCtrl.text.trim().isEmpty) {
+                      AppToast.warning(
+                        dialogCtx,
+                        'Chế độ Mẫu & Từ khóa cần nhập ít nhất 1 dòng mẫu câu trả lời.',
+                      );
+                      return;
+                    }
                   } else if (url.isEmpty) {
                     AppToast.warning(
                       dialogCtx,
@@ -1907,6 +2140,7 @@ class _CalendarScreenState extends State<CalendarScreen> {
                     return;
                   }
 
+                  final parsedAutoReplyMax = (int.tryParse(autoReplyMaxCtrl.text.trim()) ?? 5).clamp(1, 50);
                   final title = rawTitle.isNotEmpty
                       ? rawTitle
                       : _buildAutoTaskTitle(
@@ -1916,15 +2150,30 @@ class _CalendarScreenState extends State<CalendarScreen> {
                           actions: taskType == 'smart_clicker'
                               ? smartClickerActions.toList()
                               : selectedActions.toList(),
-                          maxItems: maxItems,
+                          maxItems: taskType == 'auto_reply_comment' ? parsedAutoReplyMax : maxItems,
                           scenarioName: effectiveScenarioNameToSave,
+                          autoReplyMode: autoReplyMode,
+                          autoReplyPlatform: autoReplyPlatform,
                         );
 
                   final effectiveTaskActions = taskType == 'channel_engage'
                       ? selectedActions.toList()
-                      : (taskType == 'smart_clicker' ? smartClickerActions.toList() : <String>[]);
+                      : (taskType == 'smart_clicker'
+                          ? smartClickerActions.toList()
+                          : (taskType == 'auto_reply_comment' ? const <String>['auto_reply_comment'] : <String>[]));
                   final effectiveTargetType = taskType == 'channel_engage' ? targetType : 'post';
-                  final effectiveMaxItems = (taskType == 'channel_engage' && targetType != 'post') ? maxItems : 1;
+                  final effectiveMaxItems = taskType == 'auto_reply_comment'
+                      ? parsedAutoReplyMax
+                      : ((taskType == 'channel_engage' && targetType != 'post') ? maxItems : 1);
+                  final effectiveCommentStyle = taskType == 'auto_reply_comment' ? autoReplyMode : commentStyle;
+                  final effectiveCommentContent = taskType == 'auto_reply_comment'
+                      ? ScheduleTaskModel.encodeAutoReplyConfig(
+                          platform: autoReplyPlatform,
+                          prompt: autoReplyPromptCtrl.text,
+                          templates: autoReplyTemplatesCtrl.text,
+                          skipKeywords: autoReplySkipKwCtrl.text,
+                        )
+                      : commentCtrl.text.trim();
 
                   final scheduledDateTime = DateTime(
                     chosenDate.year,
@@ -1946,8 +2195,8 @@ class _CalendarScreenState extends State<CalendarScreen> {
                           maxItems: effectiveMaxItems,
                           selectionStrategy: selectionStrategy,
                           recurrenceRule: recurrenceRule,
-                          commentStyle: commentStyle,
-                          commentContent: commentCtrl.text.trim(),
+                          commentStyle: effectiveCommentStyle,
+                          commentContent: effectiveCommentContent,
                           clickerScenarioName: effectiveScenarioNameToSave,
                           clickerScenarioType: clickerScenarioType,
                           clickerBackupPath: editingTask.clickerBackupPath,
@@ -1968,8 +2217,8 @@ class _CalendarScreenState extends State<CalendarScreen> {
                           maxItems: effectiveMaxItems,
                           selectionStrategy: selectionStrategy,
                           recurrenceRule: recurrenceRule,
-                          commentStyle: commentStyle,
-                          commentContent: commentCtrl.text.trim(),
+                          commentStyle: effectiveCommentStyle,
+                          commentContent: effectiveCommentContent,
                           clickerScenarioName: effectiveScenarioNameToSave,
                           clickerScenarioType: clickerScenarioType,
                           clickerDurationSeconds: parsedDuration < 0 ? 0 : parsedDuration,
@@ -2019,6 +2268,7 @@ class _CalendarScreenState extends State<CalendarScreen> {
         'share' => 'Chia sẻ',
         'post' => 'Đăng bài',
         'smart_clicker' => 'Người dẫn đường',
+        'auto_reply_comment' => 'Trả lời comment',
         _ => action,
       };
 
@@ -2029,9 +2279,26 @@ class _CalendarScreenState extends State<CalendarScreen> {
     required List<String> actions,
     required int maxItems,
     required String scenarioName,
+    String autoReplyMode = 'ai',
+    String autoReplyPlatform = 'auto',
   }) {
     if (taskType == 'smart_clicker') {
       return scenarioName.isNotEmpty ? 'Người dẫn đường — $scenarioName' : 'Người dẫn đường tự chạy';
+    }
+    if (taskType == 'auto_reply_comment') {
+      final modeTag = switch (autoReplyMode) {
+        'template' => 'Mẫu & Từ khóa',
+        'hybrid' => 'Kết hợp',
+        _ => 'AI',
+      };
+      final platTag = switch (autoReplyPlatform) {
+        'facebook' => ' Facebook',
+        'tiktok' => ' TikTok',
+        'youtube' => ' YouTube',
+        'instagram' => ' Instagram',
+        _ => '',
+      };
+      return 'Tự động trả lời comment$platTag ($modeTag • tối đa $maxItems)';
     }
     final lower = url.toLowerCase();
     final plat = lower.contains('youtube') || lower.contains('youtu.be')
@@ -2576,6 +2843,7 @@ class _CalendarScreenState extends State<CalendarScreen> {
                           if (t.taskType == 'livestream') tagColor = Colors.purpleAccent;
                           if (t.taskType == 'post') tagColor = AppColors.accent;
                           if (t.taskType == 'smart_clicker') tagColor = AppColors.warning;
+                          if (t.taskType == 'auto_reply_comment') tagColor = AppColors.accent;
 
                           final timeStr = DateFormat('HH:mm').format(t.scheduledTime);
                           final taskLabel = t.title.trim().isNotEmpty ? t.title.trim() : t.taskType;
@@ -2784,6 +3052,9 @@ class _CalendarScreenState extends State<CalendarScreen> {
                                     } else if (t.taskType == 'smart_clicker') {
                                       tagColor = AppColors.warning;
                                       iconData = Icons.touch_app_rounded;
+                                    } else if (t.taskType == 'auto_reply_comment') {
+                                      tagColor = AppColors.accent;
+                                      iconData = Icons.quickreply_rounded;
                                     }
 
                                     final timeStr = DateFormat('HH:mm').format(t.scheduledTime);
@@ -3018,6 +3289,7 @@ class _CalendarScreenState extends State<CalendarScreen> {
                                   if (t.taskType == 'livestream') tagColor = Colors.purpleAccent;
                                   if (t.taskType == 'post') tagColor = AppColors.accent;
                                   if (t.taskType == 'smart_clicker') tagColor = AppColors.warning;
+                                  if (t.taskType == 'auto_reply_comment') tagColor = AppColors.accent;
 
                                   final timeStr = DateFormat('HH:mm').format(t.scheduledTime);
                                   final label = t.title.trim().isNotEmpty ? t.title.trim() : t.taskType;
@@ -3606,6 +3878,10 @@ class _CalendarScreenState extends State<CalendarScreen> {
       typeColor = AppColors.warning;
       typeIcon = Icons.touch_app_rounded;
       typeLabel = 'Người dẫn đường';
+    } else if (task.taskType == 'auto_reply_comment') {
+      typeColor = AppColors.accent;
+      typeIcon = Icons.quickreply_rounded;
+      typeLabel = 'Trả lời comment';
     }
 
     final isCompleted = task.status == 'completed';
@@ -3804,7 +4080,53 @@ class _CalendarScreenState extends State<CalendarScreen> {
           ),
         ],
 
-        if (task.commentContent != null && task.commentContent!.isNotEmpty) ...[
+        if (task.isAutoReplyComment) ...[
+          const SizedBox(height: 8),
+          () {
+            final cfg = task.autoReplyConfig;
+            return Container(
+              width: double.infinity,
+              padding: const EdgeInsets.all(10),
+              decoration: BoxDecoration(
+                color: AppColors.sidebarBg,
+                borderRadius: BorderRadius.circular(6),
+                border: Border.all(color: AppColors.accent.withValues(alpha: 0.4)),
+              ),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    'Chế độ: ${task.autoReplyModeLabel} • Nền tảng: ${cfg.platform.toUpperCase()} • Tối đa: ${task.maxItems} comment/lượt',
+                    style: const TextStyle(fontSize: 11.5, fontWeight: FontWeight.w600, color: AppColors.accent),
+                  ),
+                  if (cfg.prompt.isNotEmpty) ...[
+                    const SizedBox(height: 4),
+                    Text(
+                      'Chỉ dẫn AI: ${cfg.prompt}',
+                      style: const TextStyle(fontSize: 11, color: AppColors.textWhite),
+                    ),
+                  ],
+                  if (cfg.templates.isNotEmpty) ...[
+                    const SizedBox(height: 4),
+                    Text(
+                      'Mẫu / Từ khóa:\n${cfg.templates}',
+                      style: const TextStyle(fontSize: 11, color: AppColors.textBody),
+                    ),
+                  ],
+                  if (cfg.skipKeywords.isNotEmpty) ...[
+                    const SizedBox(height: 4),
+                    Text(
+                      'Từ khóa bỏ qua: ${cfg.skipKeywords}',
+                      style: const TextStyle(fontSize: 10.5, color: AppColors.textMuted),
+                    ),
+                  ],
+                ],
+              ),
+            );
+          }(),
+        ],
+
+        if (!task.isAutoReplyComment && task.commentContent != null && task.commentContent!.isNotEmpty) ...[
           const SizedBox(height: 10),
           Container(
             width: double.infinity,

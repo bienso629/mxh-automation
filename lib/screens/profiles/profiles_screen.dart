@@ -560,15 +560,6 @@ class _ProfilesScreenState extends State<ProfilesScreen> {
     final clickerScenarioCtrl = TextEditingController(text: persona.clickerScenarioName ?? '');
     final clickerTargetAppCtrl = TextEditingController(text: persona.clickerTargetAppOrUrl ?? '');
     bool clickerHideMenu = persona.clickerHideMenu;
-    bool autoReplyCommentEnabled = persona.autoReplyCommentEnabled;
-    String autoReplyMode = persona.autoReplyMode;
-    String autoReplyExecutionTarget = persona.autoReplyExecutionTarget;
-    final autoReplyUrlsCtrl = TextEditingController(text: persona.autoReplyTargetUrls ?? '');
-    final autoReplyPromptCtrl = TextEditingController(text: persona.autoReplyPrompt ?? '');
-    final autoReplyTemplatesCtrl = TextEditingController(text: persona.autoReplyTemplates ?? '');
-    final autoReplySkipKwCtrl = TextEditingController(text: persona.autoReplySkipKeywords ?? '');
-    final autoReplyIntervalCtrl = TextEditingController(text: persona.autoReplyIntervalMinutes.toString());
-    final autoReplyMaxCtrl = TextEditingController(text: persona.autoReplyMaxPerRun.toString());
     bool autoPostVideoEnabled = persona.autoPostVideoEnabled;
     final videoWatchFolderCtrl = TextEditingController(
       text: AutoVideoUploadService.resolveEffectiveWatchFolder(persona),
@@ -2373,239 +2364,6 @@ class _ProfilesScreenState extends State<ProfilesScreen> {
                                 ),
                               ),
                             const SizedBox(height: 12),
-                            // Cấu hình Tự động trả lời Comment riêng cho nhân vật này
-                            Container(
-                              width: double.infinity,
-                              padding: const EdgeInsets.all(12),
-                              decoration: BoxDecoration(
-                                color: AppColors.inputBg,
-                                borderRadius: BorderRadius.circular(6),
-                                border: Border.all(
-                                  color: autoReplyCommentEnabled
-                                      ? AppColors.accent.withValues(alpha: 0.5)
-                                      : AppColors.borderDark,
-                                ),
-                              ),
-                              child: Column(
-                                crossAxisAlignment: CrossAxisAlignment.start,
-                                children: [
-                                  Row(
-                                    children: [
-                                      Icon(
-                                        Icons.quickreply_rounded,
-                                        size: 16,
-                                        color: autoReplyCommentEnabled ? AppColors.accent : AppColors.primaryLight,
-                                      ),
-                                      const SizedBox(width: 8),
-                                      const Expanded(
-                                        child: Text(
-                                          'Tự động trả lời comment cho Profile này',
-                                          style: TextStyle(
-                                            fontSize: 12,
-                                            fontWeight: FontWeight.bold,
-                                            color: AppColors.textWhite,
-                                          ),
-                                        ),
-                                      ),
-                                      SizedBox(
-                                        height: 24,
-                                        child: Switch(
-                                          value: autoReplyCommentEnabled,
-                                          onChanged: (val) => setDialogState(() => autoReplyCommentEnabled = val),
-                                        ),
-                                      ),
-                                    ],
-                                  ),
-                                  const SizedBox(height: 3),
-                                  const Text(
-                                    'Khi bật, profile sẽ tự động quét và trả lời bình luận mới theo tính cách AI hoặc mẫu từ khóa (chống trả lời lặp bằng SQLite).',
-                                    style: TextStyle(fontSize: 10, color: AppColors.textDim),
-                                  ),
-                                  if (autoReplyCommentEnabled) ...[
-                                    const SizedBox(height: 10),
-                                    Wrap(
-                                      spacing: 6,
-                                      runSpacing: 6,
-                                      children: [
-                                        for (final m in [
-                                          ('ai', 'AI ngữ cảnh'),
-                                          ('template', 'Mẫu & Từ khóa'),
-                                          ('hybrid', 'Kết hợp (Mẫu -> AI)'),
-                                        ])
-                                          InkWell(
-                                            onTap: () => setDialogState(() => autoReplyMode = m.$1),
-                                            borderRadius: BorderRadius.circular(4),
-                                            child: Container(
-                                              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
-                                              decoration: BoxDecoration(
-                                                color: autoReplyMode == m.$1
-                                                    ? AppColors.accent.withValues(alpha: 0.16)
-                                                    : AppColors.sidebarBg,
-                                                borderRadius: BorderRadius.circular(4),
-                                                border: Border.all(
-                                                  color: autoReplyMode == m.$1 ? AppColors.accent : AppColors.borderDark,
-                                                ),
-                                              ),
-                                              child: Text(
-                                                m.$2,
-                                                style: TextStyle(
-                                                  fontSize: 10.5,
-                                                  fontWeight: FontWeight.w600,
-                                                  color: autoReplyMode == m.$1 ? AppColors.accent : AppColors.textBody,
-                                                ),
-                                              ),
-                                            ),
-                                          ),
-                                        const SizedBox(width: 8),
-                                        for (final t in [
-                                          ('auto', 'Chạy: Tự động'),
-                                          ('browser', 'Chạy: Browser'),
-                                          ('device', 'Chạy: Android'),
-                                        ])
-                                          InkWell(
-                                            onTap: () => setDialogState(() => autoReplyExecutionTarget = t.$1),
-                                            borderRadius: BorderRadius.circular(4),
-                                            child: Container(
-                                              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
-                                              decoration: BoxDecoration(
-                                                color: autoReplyExecutionTarget == t.$1
-                                                    ? AppColors.accentCyan.withValues(alpha: 0.16)
-                                                    : AppColors.sidebarBg,
-                                                borderRadius: BorderRadius.circular(4),
-                                                border: Border.all(
-                                                  color: autoReplyExecutionTarget == t.$1
-                                                      ? AppColors.accentCyan
-                                                      : AppColors.borderDark,
-                                                ),
-                                              ),
-                                              child: Text(
-                                                t.$2,
-                                                style: TextStyle(
-                                                  fontSize: 10.5,
-                                                  fontWeight: FontWeight.w600,
-                                                  color: autoReplyExecutionTarget == t.$1
-                                                      ? AppColors.accentCyan
-                                                      : AppColors.textBody,
-                                                ),
-                                              ),
-                                            ),
-                                          ),
-                                      ],
-                                    ),
-                                    const SizedBox(height: 8),
-                                    const Text(
-                                      'Link bài viết / Page / Video theo dõi (mỗi dòng 1 link, để trống = quét trang đang mở):',
-                                      style: TextStyle(fontSize: 10.5, fontWeight: FontWeight.w600, color: AppColors.textMuted),
-                                    ),
-                                    const SizedBox(height: 4),
-                                    TextField(
-                                      controller: autoReplyUrlsCtrl,
-                                      minLines: 2,
-                                      maxLines: 3,
-                                      style: const TextStyle(fontSize: 11.5, fontFamily: 'monospace', color: AppColors.primaryLight),
-                                      decoration: const InputDecoration(
-                                        contentPadding: EdgeInsets.all(8),
-                                        hintText: 'https://www.facebook.com/tenpage/posts/...',
-                                        hintStyle: TextStyle(fontSize: 11, color: AppColors.textDim),
-                                      ),
-                                    ),
-                                    if (autoReplyMode == 'ai' || autoReplyMode == 'hybrid') ...[
-                                      const SizedBox(height: 8),
-                                      const Text(
-                                        'Kịch bản / Chỉ dẫn trả lời cho AI:',
-                                        style: TextStyle(fontSize: 10.5, fontWeight: FontWeight.w600, color: AppColors.textMuted),
-                                      ),
-                                      const SizedBox(height: 4),
-                                      TextField(
-                                        controller: autoReplyPromptCtrl,
-                                        minLines: 2,
-                                        maxLines: 3,
-                                        style: const TextStyle(fontSize: 11.5, color: AppColors.textWhite),
-                                        decoration: const InputDecoration(
-                                          contentPadding: EdgeInsets.all(8),
-                                          hintText: 'VD: Trả lời tự nhiên, thân thiện, hỏi giá thì mời inbox...',
-                                          hintStyle: TextStyle(fontSize: 11, color: AppColors.textDim),
-                                        ),
-                                      ),
-                                    ],
-                                    if (autoReplyMode == 'template' || autoReplyMode == 'hybrid') ...[
-                                      const SizedBox(height: 8),
-                                      const Text(
-                                        'Mẫu câu / Từ khóa (`từ khóa => câu trả lời`, hỗ trợ `{name}`):',
-                                        style: TextStyle(fontSize: 10.5, fontWeight: FontWeight.w600, color: AppColors.textMuted),
-                                      ),
-                                      const SizedBox(height: 4),
-                                      TextField(
-                                        controller: autoReplyTemplatesCtrl,
-                                        minLines: 2,
-                                        maxLines: 3,
-                                        style: const TextStyle(fontSize: 11.5, color: AppColors.textBody),
-                                        decoration: const InputDecoration(
-                                          contentPadding: EdgeInsets.all(8),
-                                          hintText: 'giá, ib => Dạ {name} check inbox giúp em ạ!\nCảm ơn {name} đã bình luận!',
-                                          hintStyle: TextStyle(fontSize: 10.5, color: AppColors.textDim),
-                                        ),
-                                      ),
-                                    ],
-                                    const SizedBox(height: 8),
-                                    Row(
-                                      children: [
-                                        Expanded(
-                                          flex: 3,
-                                          child: SizedBox(
-                                            height: 34,
-                                            child: TextField(
-                                              controller: autoReplySkipKwCtrl,
-                                              style: const TextStyle(fontSize: 11, color: AppColors.textWhite),
-                                              decoration: const InputDecoration(
-                                                contentPadding: EdgeInsets.symmetric(horizontal: 8, vertical: 6),
-                                                hintText: 'Từ khóa bỏ qua (spam, vay vốn...)',
-                                                hintStyle: TextStyle(fontSize: 10.5, color: AppColors.textDim),
-                                              ),
-                                            ),
-                                          ),
-                                        ),
-                                        const SizedBox(width: 6),
-                                        Expanded(
-                                          flex: 1,
-                                          child: SizedBox(
-                                            height: 34,
-                                            child: TextField(
-                                              controller: autoReplyIntervalCtrl,
-                                              keyboardType: TextInputType.number,
-                                              style: const TextStyle(fontSize: 11.5, fontFamily: 'monospace', color: AppColors.primaryLight),
-                                              decoration: const InputDecoration(
-                                                contentPadding: EdgeInsets.symmetric(horizontal: 8, vertical: 6),
-                                                hintText: 'Phút',
-                                                suffixText: 'p',
-                                              ),
-                                            ),
-                                          ),
-                                        ),
-                                        const SizedBox(width: 6),
-                                        Expanded(
-                                          flex: 1,
-                                          child: SizedBox(
-                                            height: 34,
-                                            child: TextField(
-                                              controller: autoReplyMaxCtrl,
-                                              keyboardType: TextInputType.number,
-                                              style: const TextStyle(fontSize: 11.5, fontFamily: 'monospace', color: AppColors.accent),
-                                              decoration: const InputDecoration(
-                                                contentPadding: EdgeInsets.symmetric(horizontal: 8, vertical: 6),
-                                                hintText: 'Max',
-                                                suffixText: 'c',
-                                              ),
-                                            ),
-                                          ),
-                                        ),
-                                      ],
-                                    ),
-                                  ],
-                                ],
-                              ),
-                            ),
-                            const SizedBox(height: 12),
                             // Thư mục tự động thả video đăng lên Profile này
                             Container(
                               width: double.infinity,
@@ -3630,28 +3388,16 @@ class _ProfilesScreenState extends State<ProfilesScreen> {
                                         ? clickerTargetAppCtrl.text.trim()
                                         : null,
                                     clickerHideMenu: clickerHideMenu,
-                                    autoReplyCommentEnabled: autoReplyCommentEnabled,
-                                    autoReplyMode: autoReplyMode,
+                                    autoReplyCommentEnabled: currentP.autoReplyCommentEnabled,
+                                    autoReplyMode: currentP.autoReplyMode,
                                     autoReplyPlatform: currentP.autoReplyPlatform,
-                                    autoReplyExecutionTarget: autoReplyExecutionTarget,
-                                    autoReplyTargetUrls: autoReplyUrlsCtrl.text.trim().isNotEmpty
-                                        ? autoReplyUrlsCtrl.text.trim()
-                                        : null,
-                                    autoReplyPrompt: autoReplyPromptCtrl.text.trim().isNotEmpty
-                                        ? autoReplyPromptCtrl.text.trim()
-                                        : null,
-                                    autoReplyTemplates: autoReplyTemplatesCtrl.text.trim().isNotEmpty
-                                        ? autoReplyTemplatesCtrl.text.trim()
-                                        : null,
-                                    autoReplySkipKeywords: autoReplySkipKwCtrl.text.trim().isNotEmpty
-                                        ? autoReplySkipKwCtrl.text.trim()
-                                        : null,
-                                    autoReplyIntervalMinutes: (int.tryParse(autoReplyIntervalCtrl.text.trim()) ??
-                                            currentP.autoReplyIntervalMinutes)
-                                        .clamp(1, 1440),
-                                    autoReplyMaxPerRun: (int.tryParse(autoReplyMaxCtrl.text.trim()) ??
-                                            currentP.autoReplyMaxPerRun)
-                                        .clamp(1, 50),
+                                    autoReplyExecutionTarget: currentP.autoReplyExecutionTarget,
+                                    autoReplyTargetUrls: currentP.autoReplyTargetUrls,
+                                    autoReplyPrompt: currentP.autoReplyPrompt,
+                                    autoReplyTemplates: currentP.autoReplyTemplates,
+                                    autoReplySkipKeywords: currentP.autoReplySkipKeywords,
+                                    autoReplyIntervalMinutes: currentP.autoReplyIntervalMinutes,
+                                    autoReplyMaxPerRun: currentP.autoReplyMaxPerRun,
                                     autoPostVideoEnabled: autoPostVideoEnabled,
                                     videoWatchFolder: videoWatchFolderCtrl.text.trim().isNotEmpty
                                         ? videoWatchFolderCtrl.text.trim()

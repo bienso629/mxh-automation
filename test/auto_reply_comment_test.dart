@@ -4,6 +4,8 @@ import 'package:agent_mxh_auto/core/services/auto_reply_comment_service.dart';
 import 'package:agent_mxh_auto/core/services/database_service.dart';
 import 'package:agent_mxh_auto/models/comment_reply_log_model.dart';
 import 'package:agent_mxh_auto/models/persona_profile_model.dart';
+import 'package:agent_mxh_auto/models/schedule_task_model.dart';
+import 'package:agent_mxh_auto/providers/schedule_provider.dart';
 
 void main() {
   final testUserKey = 'autoreply_test_${DateTime.now().millisecondsSinceEpoch}';
@@ -337,6 +339,98 @@ Rất vui được {ten} quan tâm ạ!
       expect(run2.ok, isTrue);
       expect(run2.repliedCount, 0);
       expect(run2.skippedCount, 3);
+    });
+  });
+
+  group('Lịch Kế Hoạch - Tác vụ Tự động trả lời comment (auto_reply_comment)', () {
+    test('ScheduleTaskModel & ScheduleProvider lưu, chạy và lặp lại chu kỳ ngắn (every_15m) đúng cấu hình', () async {
+      final persona = PersonaProfile(
+        ip: '127.0.0.1',
+        entryKey: '127.0.0.1##sched_ar',
+        name: 'Lan Anh Lịch Trình',
+        age: 25,
+        gender: 'Nữ',
+        bio: 'Hỗ trợ khách hàng',
+        avatarPrompt: '',
+      );
+      await DatabaseService().upsertPersonaProfile(persona);
+
+      final provider = ScheduleProvider();
+      PersonaProfile? capturedPersona;
+      provider.personasLoaderOverride = () async => {persona.effectiveEntryKey: persona};
+      provider.autoReplyTaskRunnerOverride = ({
+        required PersonaProfile effectivePersona,
+        required ScheduleTaskModel task,
+        String? adbSerial,
+        String? adbPath,
+        required void Function(String status) onStatus,
+      }) async {
+        capturedPersona = effectivePersona;
+        onStatus('Đang quét bình luận theo lịch...');
+        return const AutoReplyRunSummary(
+          ok: true,
+          executionMode: 'device',
+          scannedCount: 4,
+          repliedCount: 2,
+          skippedCount: 2,
+          summary: 'Đã trả lời 2/4 bình luận theo Lịch Kế Hoạch.',
+        );
+      };
+
+      final encodedCfg = ScheduleTaskModel.encodeAutoReplyConfig(
+        platform: 'facebook',
+        prompt: 'Xưng em/anh, giọng niềm nở.',
+        templates: 'giá => Dạ {name} check inbox ạ!',
+        skipKeywords: 'spam, vay vốn',
+      );
+      final scheduledAt = DateTime.now().subtract(const Duration(minutes: 1));
+
+      final created = await provider.createTask(
+        title: 'Trả lời comment Page sáng nay',
+        taskType: 'auto_reply_comment',
+        executionMode: 'device',
+        targetUrl: 'https://www.facebook.com/demo/posts/100',
+        actions: const ['auto_reply_comment'],
+        maxItems: 7,
+        recurrenceRule: 'every_15m',
+        commentStyle: 'hybrid',
+        commentContent: encodedCfg,
+        personaIps: [persona.effectiveEntryKey],
+        scheduledTime: scheduledAt,
+      );
+      expect(created, isTrue);
+
+      // Kiểm chứng đọc lại từ SQLite bảo toàn toàn bộ trường auto_reply_comment & every_15m
+      final stored = await DatabaseService().getScheduleTasks();
+      final savedTask = stored.firstWhere((t) => t.title == 'Trả lời comment Page sáng nay');
+      expect(savedTask.isAutoReplyComment, isTrue);
+      expect(savedTask.autoReplyMode, 'hybrid');
+      expect(savedTask.recurrenceRule, 'every_15m');
+      expect(savedTask.recurrenceLabel, 'Mỗi 15 phút');
+      expect(savedTask.maxItems, 7);
+      expect(savedTask.autoReplyConfig.platform, 'facebook');
+      expect(savedTask.autoReplyConfig.prompt, 'Xưng em/anh, giọng niềm nở.');
+      expect(savedTask.autoReplyConfig.templates, contains('{name}'));
+      expect(savedTask.autoReplyConfig.skipKeywords, 'spam, vay vốn');
+
+      // Thực thi tác vụ qua ScheduleProvider
+      final executed = await provider.executeTaskNow(savedTask);
+      expect(executed, isNotNull);
+      expect(executed!.status, 'completed');
+      expect(capturedPersona, isNotNull);
+      expect(capturedPersona!.autoReplyMode, 'hybrid');
+      expect(capturedPersona!.autoReplyPlatform, 'facebook');
+      expect(capturedPersona!.autoReplyExecutionTarget, 'device');
+      expect(capturedPersona!.autoReplyMaxPerRun, 7);
+      expect(capturedPersona!.autoReplyTargetUrls, 'https://www.facebook.com/demo/posts/100');
+      expect(capturedPersona!.autoReplySkipKeywords, 'spam, vay vốn');
+
+      // Tự sinh phiên lặp lại kế tiếp sau 15 phút
+      final nextPending = provider.tasks.where(
+        (t) => t.title == 'Trả lời comment Page sáng nay' && t.status == 'pending' && t.id != savedTask.id,
+      );
+      expect(nextPending, isNotEmpty);
+      provider.dispose();
     });
   });
 }

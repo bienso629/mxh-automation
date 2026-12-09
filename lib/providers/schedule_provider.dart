@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:io';
 import 'package:flutter/material.dart';
 import '../core/services/adb_manager_service.dart';
+import '../core/services/auto_reply_comment_service.dart';
 import '../core/services/cli_automation_bridge_service.dart';
 import '../core/services/database_service.dart';
 import '../core/services/local_config_service.dart';
@@ -45,6 +46,14 @@ typedef ScheduleSmartClickerTaskRunner = Future<SmartAutoClickerRunResult> Funct
   required String adbPath,
   required void Function(String status) onStatus,
   required bool Function() isCancelled,
+});
+
+typedef ScheduleAutoReplyTaskRunner = Future<AutoReplyRunSummary> Function({
+  required PersonaProfile effectivePersona,
+  required ScheduleTaskModel task,
+  String? adbSerial,
+  String? adbPath,
+  required void Function(String status) onStatus,
 });
 
 class _ResourceWaiter {
@@ -265,6 +274,7 @@ class ScheduleProvider extends ChangeNotifier {
   ScheduleDeviceTaskRunner? deviceTaskRunnerOverride;
   ScheduleAiTaskRunner? aiTaskRunnerOverride;
   ScheduleSmartClickerTaskRunner? smartClickerTaskRunnerOverride;
+  ScheduleAutoReplyTaskRunner? autoReplyTaskRunnerOverride;
   Future<ServerModel?> Function()? serverResolverOverride;
   Future<Map<String, PersonaProfile>> Function()? personasLoaderOverride;
   int? maxConcurrentDeviceSlotsOverride;
@@ -1276,7 +1286,8 @@ class ScheduleProvider extends ChangeNotifier {
     bool shouldManageRealDeviceLifecycle = isDeviceMode &&
         deviceTaskRunnerOverride == null &&
         aiTaskRunnerOverride == null &&
-        smartClickerTaskRunnerOverride == null;
+        smartClickerTaskRunnerOverride == null &&
+        autoReplyTaskRunnerOverride == null;
 
     try {
       // 1. Khóa tài nguyên theo đúng profile + thiết bị (FIFO) để tránh xung đột khi chạy trùng
@@ -1445,6 +1456,109 @@ class ScheduleProvider extends ChangeNotifier {
           if (ev.isNotEmpty) {
             verifiedEvidences.add('${persona.name}: $ev');
           }
+          return;
+        }
+
+        // Nhánh thực thi Tự động trả lời comment theo Lịch Kế Hoạch (hỗ trợ cả Thiết bị Android/LDPlayer và Trình duyệt CDP)
+        if (refreshed.isAutoReplyComment) {
+          final cfg = refreshed.autoReplyConfig;
+          final effectivePersona = persona.copyWith(
+            autoReplyCommentEnabled: true,
+            autoReplyMode: refreshed.autoReplyMode,
+            autoReplyPlatform: cfg.platform,
+            autoReplyExecutionTarget: isDeviceMode ? 'device' : 'browser',
+            autoReplyTargetUrls: refreshed.targetUrl.trim().isNotEmpty ? refreshed.targetUrl.trim() : null,
+            clearAutoReplyTargetUrls: refreshed.targetUrl.trim().isEmpty,
+            autoReplyPrompt: cfg.prompt.isNotEmpty ? cfg.prompt : null,
+            clearAutoReplyPrompt: cfg.prompt.isEmpty,
+            autoReplyTemplates: cfg.templates.isNotEmpty ? cfg.templates : null,
+            clearAutoReplyTemplates: cfg.templates.isEmpty,
+            autoReplySkipKeywords: cfg.skipKeywords.isNotEmpty ? cfg.skipKeywords : null,
+            clearAutoReplySkipKeywords: cfg.skipKeywords.isEmpty,
+            autoReplyMaxPerRun: refreshed.maxItems.clamp(1, 50),
+          );
+
+          String? resolvedAdbSerial;
+          String? resolvedAdbPath;
+
+          if (autoReplyTaskRunnerOverride == null) {
+            if (isDeviceMode) {
+              _updateLiveResultNote(taskId, '[${persona.name}] Đang khởi chạy thiết bị Android để tự động trả lời comment...');
+              await _socks5Service.ensureDeviceCapacity(maxConcurrent: maxDeviceSlots, exemptIps: [key]);
+              final launched = await _socks5Service.launchPersonaDevice(
+                ip: persona.ip,
+                entryKey: key,
+                server: effectiveServer,
+                deviceType: persona.deviceType,
+                avdName: persona.avdName,
+                remoteDeviceAddress: persona.useExternalDevice ? persona.externalDeviceAddress : null,
+                startUrl: null,
+                skipAutoClickerAutoStart: true,
+              );
+              if (!launched) {
+                throw Exception('Không thể khởi chạy thiết bị Android cho ${persona.name}');
+              }
+              if (isCancelled()) return;
+              _updateLiveResultNote(taskId, '[${persona.name}] Đang chờ thiết bị Android sẵn sàng qua ADB...');
+              resolvedAdbSerial = await _waitForDeviceBootReady(persona, isCancelled: isCancelled);
+              if (isCancelled()) return;
+              if (resolvedAdbSerial == null || resolvedAdbSerial.isEmpty) {
+                throw Exception('Thiết bị Android cho ${persona.name} không phản hồi ADB sau khi khởi chạy.');
+              }
+              resolvedAdbPath = await _adbManagerService.resolveAdbPath();
+              await Future.delayed(const Duration(seconds: 2));
+              if (isCancelled()) return;
+            } else {
+              _updateLiveResultNote(taskId, '[${persona.name}] Đang mở trình duyệt profile để tự động trả lời comment...');
+              final firstUrl = refreshed.targetUrls.isNotEmpty ? refreshed.targetUrls.first : '';
+              final launched = await _socks5Service.launchPersonaBrowser(
+                ip: persona.ip,
+                server: effectiveServer,
+                startUrl: firstUrl,
+                browserProfileId: persona.browserProfileId,
+                entryKey: key,
+              );
+              if (!launched) {
+                throw Exception('Trình duyệt không khởi chạy thành công cho ${persona.name}');
+              }
+              if (isCancelled()) return;
+              await Future.delayed(const Duration(seconds: 2));
+            }
+          }
+
+          DateTime lastUiStatusPush = DateTime.fromMillisecondsSinceEpoch(0);
+          void pushStatus(String status) {
+            final now = DateTime.now();
+            if (now.difference(lastUiStatusPush) >= const Duration(milliseconds: 900)) {
+              lastUiStatusPush = now;
+              _updateLiveResultNote(taskId, '[${persona.name}] $status');
+            }
+          }
+
+          final replySummary = autoReplyTaskRunnerOverride != null
+              ? await autoReplyTaskRunnerOverride!(
+                  effectivePersona: effectivePersona,
+                  task: refreshed,
+                  adbSerial: resolvedAdbSerial,
+                  adbPath: resolvedAdbPath,
+                  onStatus: pushStatus,
+                )
+              : await AutoReplyCommentService().runSingleAutoReplyCycle(
+                  persona: effectivePersona,
+                  adbExeOverride: resolvedAdbPath,
+                  deviceSerialOverride: resolvedAdbSerial,
+                  onStatus: pushStatus,
+                );
+
+          if (isCancelled()) return;
+          if (!replySummary.ok) {
+            throw Exception(
+              replySummary.error?.trim().isNotEmpty == true
+                  ? replySummary.error!.trim()
+                  : replySummary.summary,
+            );
+          }
+          verifiedEvidences.add('${persona.name}: ${replySummary.summary}');
           return;
         }
 
