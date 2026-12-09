@@ -139,9 +139,9 @@ class AppUpdateService extends ChangeNotifier {
 
   /// Phiên bản ứng dụng hiện tại (tự động đồng bộ từ `pubspec.yaml` qua `--dart-define` khi build release).
   static const String currentVersion =
-      String.fromEnvironment('APP_VERSION', defaultValue: '1.3.6');
+      String.fromEnvironment('APP_VERSION', defaultValue: '1.3.7');
   static const int currentBuildNumber =
-      int.fromEnvironment('APP_BUILD_NUMBER', defaultValue: 9);
+      int.fromEnvironment('APP_BUILD_NUMBER', defaultValue: 10);
 
   /// Thư mục Google Drive công khai mặc định chứa các bản phát hành của phần mềm.
   static const String defaultDriveFolderId = '1-q0TufuSBqKLPPz8vj8kfHrXSjB8_Sng';

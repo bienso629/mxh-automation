@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:provider/provider.dart';
 import 'core/services/auto_reply_comment_service.dart';
+import 'core/services/auto_video_upload_service.dart';
 import 'core/services/database_service.dart';
 import 'core/services/local_config_service.dart';
 import 'core/services/persona_service.dart';
@@ -35,6 +36,8 @@ void main() async {
         await DatabaseService().switchUser(userKey);
         await LocalConfigService().switchUser(userKey);
         PersonaService().switchUser(userKey);
+        final savedPersonas = await PersonaService().loadSavedPersonas(forceReload: true);
+        AutoVideoUploadService().syncWatchersWithPersonas(savedPersonas);
       }
     }
   } catch (_) {}
@@ -68,6 +71,7 @@ class TaduCloudAiAgentApp extends StatelessWidget {
         ChangeNotifierProvider(create: (_) => ScheduleProvider()),
         ChangeNotifierProvider.value(value: Socks5ProxyService()),
         ChangeNotifierProvider.value(value: AutoReplyCommentService()),
+        ChangeNotifierProvider.value(value: AutoVideoUploadService()),
       ],
       child: MaterialApp(
         title: 'Diễn viên MXH',
@@ -132,6 +136,7 @@ class _AuthGateState extends State<AuthGate> with WidgetsBindingObserver {
         chatProv.resetForUserSwitch();
         schedProv.resetForUserSwitch();
         AutoReplyCommentService().resetForUserSwitch();
+        AutoVideoUploadService().resetForUserSwitch();
         if (wasAuthenticated && currentKey.isEmpty && mounted) {
           // Đóng mọi hộp thoại đang mở để người dùng thấy ngay màn hình đăng nhập và thông báo bị đăng xuất
           Navigator.of(context).popUntil((route) => route.isFirst);
@@ -140,6 +145,9 @@ class _AuthGateState extends State<AuthGate> with WidgetsBindingObserver {
           serverProv.loadServers();
           chatProv.initChat();
           schedProv.loadTasks();
+          PersonaService().loadSavedPersonas(forceReload: true).then((m) {
+            AutoVideoUploadService().syncWatchersWithPersonas(m);
+          });
         }
       });
     }

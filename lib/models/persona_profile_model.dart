@@ -43,6 +43,13 @@ class PersonaProfile {
   final String? autoReplySkipKeywords; // Từ khóa bỏ qua không trả lời (cách nhau dấu phẩy)
   final int autoReplyIntervalMinutes; // Chu kỳ tự quét comment mới (phút)
   final int autoReplyMaxPerRun; // Số comment tối đa trả lời trong 1 lượt quét
+  // Thư mục theo dõi tự động đăng video cho riêng nhân vật này
+  final bool autoPostVideoEnabled; // Bật/tắt tự theo dõi thư mục thả video
+  final String? videoWatchFolder; // Thư mục máy tính chứa video mới của riêng profile này
+  final String autoPostVideoPlatform; // 'facebook' | 'tiktok' | 'youtube' | 'instagram'
+  final String autoPostVideoExecutionTarget; // 'auto' | 'device' | 'browser'
+  final String? autoPostVideoCaptionTemplate; // Mẫu caption mặc định (hỗ trợ {filename}, hoặc đọc file .txt cùng tên)
+  final bool autoPostVideoMoveDone; // Tự chuyển video đã đăng vào thư mục con da_dang/
 
   PersonaProfile({
     required this.ip,
@@ -81,6 +88,12 @@ class PersonaProfile {
     this.autoReplySkipKeywords,
     this.autoReplyIntervalMinutes = 5,
     this.autoReplyMaxPerRun = 5,
+    this.autoPostVideoEnabled = false,
+    this.videoWatchFolder,
+    this.autoPostVideoPlatform = 'facebook',
+    this.autoPostVideoExecutionTarget = 'auto',
+    this.autoPostVideoCaptionTemplate,
+    this.autoPostVideoMoveDone = true,
   }) : entryKey = entryKey ?? ip;
 
   PersonaProfile copyWith({
@@ -120,6 +133,12 @@ class PersonaProfile {
     String? autoReplySkipKeywords,
     int? autoReplyIntervalMinutes,
     int? autoReplyMaxPerRun,
+    bool? autoPostVideoEnabled,
+    String? videoWatchFolder,
+    String? autoPostVideoPlatform,
+    String? autoPostVideoExecutionTarget,
+    String? autoPostVideoCaptionTemplate,
+    bool? autoPostVideoMoveDone,
     bool clearSmsOrderId = false,
     bool clearAvdName = false,
     bool clearPhoneNumber = false,
@@ -133,6 +152,8 @@ class PersonaProfile {
     bool clearAutoReplyPrompt = false,
     bool clearAutoReplyTemplates = false,
     bool clearAutoReplySkipKeywords = false,
+    bool clearVideoWatchFolder = false,
+    bool clearAutoPostVideoCaptionTemplate = false,
   }) {
     return PersonaProfile(
       ip: ip ?? this.ip,
@@ -171,6 +192,14 @@ class PersonaProfile {
       autoReplySkipKeywords: clearAutoReplySkipKeywords ? null : (autoReplySkipKeywords ?? this.autoReplySkipKeywords),
       autoReplyIntervalMinutes: (autoReplyIntervalMinutes ?? this.autoReplyIntervalMinutes).clamp(1, 1440),
       autoReplyMaxPerRun: (autoReplyMaxPerRun ?? this.autoReplyMaxPerRun).clamp(1, 50),
+      autoPostVideoEnabled: autoPostVideoEnabled ?? this.autoPostVideoEnabled,
+      videoWatchFolder: clearVideoWatchFolder ? null : (videoWatchFolder ?? this.videoWatchFolder),
+      autoPostVideoPlatform: autoPostVideoPlatform ?? this.autoPostVideoPlatform,
+      autoPostVideoExecutionTarget: autoPostVideoExecutionTarget ?? this.autoPostVideoExecutionTarget,
+      autoPostVideoCaptionTemplate: clearAutoPostVideoCaptionTemplate
+          ? null
+          : (autoPostVideoCaptionTemplate ?? this.autoPostVideoCaptionTemplate),
+      autoPostVideoMoveDone: autoPostVideoMoveDone ?? this.autoPostVideoMoveDone,
     );
   }
 
@@ -211,6 +240,12 @@ class PersonaProfile {
     'auto_reply_skip_keywords': autoReplySkipKeywords,
     'auto_reply_interval_minutes': autoReplyIntervalMinutes,
     'auto_reply_max_per_run': autoReplyMaxPerRun,
+    'auto_post_video_enabled': autoPostVideoEnabled ? 1 : 0,
+    'video_watch_folder': videoWatchFolder,
+    'auto_post_video_platform': autoPostVideoPlatform,
+    'auto_post_video_execution_target': autoPostVideoExecutionTarget,
+    'auto_post_video_caption_template': autoPostVideoCaptionTemplate,
+    'auto_post_video_move_done': autoPostVideoMoveDone ? 1 : 0,
   };
 
   factory PersonaProfile.fromJson(Map<String, dynamic> json) {
@@ -268,6 +303,28 @@ class PersonaProfile {
             : (int.tryParse(rawMaxPerRun?.toString() ?? '') ?? 5))
         .clamp(1, 50);
 
+    final rawAutoPostEnabled = json['auto_post_video_enabled'];
+    final autoPostEnabled = rawAutoPostEnabled == 1 ||
+        rawAutoPostEnabled == true ||
+        rawAutoPostEnabled?.toString().toLowerCase() == 'true';
+    final rawWatchFolder = json['video_watch_folder']?.toString().trim();
+    final rawPostPlatform = json['auto_post_video_platform']?.toString().trim().toLowerCase();
+    final postPlatform = (rawPostPlatform == 'facebook' ||
+            rawPostPlatform == 'tiktok' ||
+            rawPostPlatform == 'youtube' ||
+            rawPostPlatform == 'instagram')
+        ? rawPostPlatform!
+        : 'facebook';
+    final rawPostTarget = json['auto_post_video_execution_target']?.toString().trim().toLowerCase();
+    final postTarget = (rawPostTarget == 'device' || rawPostTarget == 'browser' || rawPostTarget == 'auto')
+        ? rawPostTarget!
+        : 'auto';
+    final rawPostCaption = json['auto_post_video_caption_template']?.toString().trim();
+    final rawMoveDone = json['auto_post_video_move_done'];
+    final postMoveDone = rawMoveDone == null
+        ? true
+        : (rawMoveDone == 1 || rawMoveDone == true || rawMoveDone.toString().toLowerCase() == 'true');
+
     return PersonaProfile(
       ip: json['ip']?.toString() ?? '',
       entryKey: json['entry_key']?.toString(),
@@ -305,6 +362,12 @@ class PersonaProfile {
       autoReplySkipKeywords: (rawReplySkip != null && rawReplySkip.isNotEmpty) ? rawReplySkip : null,
       autoReplyIntervalMinutes: intervalMinutes,
       autoReplyMaxPerRun: maxPerRun,
+      autoPostVideoEnabled: autoPostEnabled,
+      videoWatchFolder: (rawWatchFolder != null && rawWatchFolder.isNotEmpty) ? rawWatchFolder : null,
+      autoPostVideoPlatform: postPlatform,
+      autoPostVideoExecutionTarget: postTarget,
+      autoPostVideoCaptionTemplate: (rawPostCaption != null && rawPostCaption.isNotEmpty) ? rawPostCaption : null,
+      autoPostVideoMoveDone: postMoveDone,
     );
   }
 }

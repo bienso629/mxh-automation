@@ -5,6 +5,7 @@ import 'package:flutter/services.dart';
 import 'package:file_picker/file_picker.dart';
 import 'package:provider/provider.dart';
 import '../../core/services/auto_reply_comment_service.dart';
+import '../../core/services/auto_video_upload_service.dart';
 import '../../core/services/persona_service.dart';
 import '../../core/services/browser_profile_service.dart';
 import '../../core/services/smart_autoclicker_service.dart';
@@ -15,6 +16,7 @@ import '../../core/services/windows_ldplayer_bridge_service.dart';
 import '../../core/theme/app_theme.dart';
 import '../../core/widgets/app_toast.dart';
 import '../../core/widgets/auto_reply_comment_dialog.dart';
+import '../../core/widgets/auto_video_upload_dialog.dart';
 import '../../core/widgets/smart_autoclicker_device_dialog.dart';
 import '../../core/widgets/tadu_dialog.dart';
 import '../../models/persona_profile_model.dart';
@@ -76,6 +78,7 @@ class _ProfilesScreenState extends State<ProfilesScreen> {
 
   Future<void> _loadPersonas({bool forceReload = false}) async {
     final saved = await _personaService.loadSavedPersonas(forceReload: forceReload);
+    AutoVideoUploadService().syncWatchersWithPersonas(saved);
     unawaited(_socks5Service.refreshRuntimeStates());
     List<String> avdList = [];
     try {
@@ -564,6 +567,14 @@ class _ProfilesScreenState extends State<ProfilesScreen> {
     final autoReplySkipKwCtrl = TextEditingController(text: persona.autoReplySkipKeywords ?? '');
     final autoReplyIntervalCtrl = TextEditingController(text: persona.autoReplyIntervalMinutes.toString());
     final autoReplyMaxCtrl = TextEditingController(text: persona.autoReplyMaxPerRun.toString());
+    bool autoPostVideoEnabled = persona.autoPostVideoEnabled;
+    final videoWatchFolderCtrl = TextEditingController(
+      text: AutoVideoUploadService.resolveEffectiveWatchFolder(persona),
+    );
+    String autoPostVideoPlatform = persona.autoPostVideoPlatform;
+    String autoPostVideoExecutionTarget = persona.autoPostVideoExecutionTarget;
+    final autoPostVideoCaptionCtrl = TextEditingController(text: persona.autoPostVideoCaptionTemplate ?? '');
+    bool autoPostVideoMoveDone = persona.autoPostVideoMoveDone;
     bool isActivatingLdPlayer = false;
     bool isSaving = false;
 
@@ -2593,6 +2604,216 @@ class _ProfilesScreenState extends State<ProfilesScreen> {
                               ),
                             ),
                             const SizedBox(height: 12),
+                            // Thư mục tự động thả video đăng lên Profile này
+                            Container(
+                              width: double.infinity,
+                              padding: const EdgeInsets.all(12),
+                              decoration: BoxDecoration(
+                                color: AppColors.inputBg,
+                                borderRadius: BorderRadius.circular(6),
+                                border: Border.all(
+                                  color: autoPostVideoEnabled
+                                      ? AppColors.accent.withValues(alpha: 0.5)
+                                      : AppColors.borderDark,
+                                ),
+                              ),
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: [
+                                  Row(
+                                    children: [
+                                      Icon(
+                                        Icons.video_library_rounded,
+                                        size: 16,
+                                        color: autoPostVideoEnabled ? AppColors.accent : AppColors.primaryLight,
+                                      ),
+                                      const SizedBox(width: 8),
+                                      const Expanded(
+                                        child: Text(
+                                          'Thư mục tự động đăng video cho Profile này',
+                                          style: TextStyle(
+                                            fontSize: 12,
+                                            fontWeight: FontWeight.bold,
+                                            color: AppColors.textWhite,
+                                          ),
+                                        ),
+                                      ),
+                                      SizedBox(
+                                        height: 24,
+                                        child: Switch(
+                                          value: autoPostVideoEnabled,
+                                          onChanged: (val) => setDialogState(() => autoPostVideoEnabled = val),
+                                        ),
+                                      ),
+                                    ],
+                                  ),
+                                  const SizedBox(height: 3),
+                                  const Text(
+                                    'Mỗi nick ảo có 1 thư mục riêng trên máy tính. Khi thả video mới vào, hệ thống tự tạm dừng Người dẫn đường trên đúng LDPlayer của nick đó, đẩy video lên đăng rồi chạy nuôi tiếp.',
+                                    style: TextStyle(fontSize: 10, color: AppColors.textDim),
+                                  ),
+                                  if (autoPostVideoEnabled) ...[
+                                    const SizedBox(height: 10),
+                                    const Text(
+                                      'Đường dẫn thư mục thả video:',
+                                      style: TextStyle(fontSize: 10.5, fontWeight: FontWeight.w600, color: AppColors.textMuted),
+                                    ),
+                                    const SizedBox(height: 4),
+                                    Row(
+                                      children: [
+                                        Expanded(
+                                          child: SizedBox(
+                                            height: 34,
+                                            child: TextField(
+                                              controller: videoWatchFolderCtrl,
+                                              style: const TextStyle(fontSize: 11, fontFamily: 'monospace', color: AppColors.primaryLight),
+                                              decoration: const InputDecoration(
+                                                contentPadding: EdgeInsets.symmetric(horizontal: 8, vertical: 6),
+                                                hintText: 'Thư mục theo dõi video...',
+                                              ),
+                                            ),
+                                          ),
+                                        ),
+                                        const SizedBox(width: 6),
+                                        OutlinedButton(
+                                          onPressed: () async {
+                                            final picked = await FilePicker.platform.getDirectoryPath(
+                                              dialogTitle: 'Chọn thư mục thả video cho ${persona.name}',
+                                            );
+                                            if (picked != null && picked.trim().isNotEmpty) {
+                                              setDialogState(() => videoWatchFolderCtrl.text = picked.trim());
+                                            }
+                                          },
+                                          style: OutlinedButton.styleFrom(
+                                            foregroundColor: AppColors.textWhite,
+                                            side: const BorderSide(color: AppColors.borderDark),
+                                            padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
+                                            minimumSize: const Size(0, 34),
+                                          ),
+                                          child: const Text('Chọn', style: TextStyle(fontSize: 10.5)),
+                                        ),
+                                        const SizedBox(width: 4),
+                                        OutlinedButton(
+                                          onPressed: () async {
+                                            final folder = videoWatchFolderCtrl.text.trim().isNotEmpty
+                                                ? videoWatchFolderCtrl.text.trim()
+                                                : AutoVideoUploadService.resolveDefaultWatchFolder(persona);
+                                            await AutoVideoUploadService.openFolderInSystemExplorer(folder);
+                                          },
+                                          style: OutlinedButton.styleFrom(
+                                            foregroundColor: AppColors.accentCyan,
+                                            side: const BorderSide(color: AppColors.accentCyan),
+                                            padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
+                                            minimumSize: const Size(0, 34),
+                                          ),
+                                          child: const Text('Mở', style: TextStyle(fontSize: 10.5)),
+                                        ),
+                                      ],
+                                    ),
+                                    const SizedBox(height: 8),
+                                    Wrap(
+                                      spacing: 6,
+                                      runSpacing: 6,
+                                      children: [
+                                        for (final pl in [
+                                          ('facebook', 'Facebook'),
+                                          ('tiktok', 'TikTok'),
+                                          ('youtube', 'YouTube'),
+                                          ('instagram', 'Instagram'),
+                                        ])
+                                          InkWell(
+                                            onTap: () => setDialogState(() => autoPostVideoPlatform = pl.$1),
+                                            borderRadius: BorderRadius.circular(4),
+                                            child: Container(
+                                              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+                                              decoration: BoxDecoration(
+                                                color: autoPostVideoPlatform == pl.$1
+                                                    ? AppColors.accent.withValues(alpha: 0.16)
+                                                    : AppColors.sidebarBg,
+                                                borderRadius: BorderRadius.circular(4),
+                                                border: Border.all(
+                                                  color: autoPostVideoPlatform == pl.$1 ? AppColors.accent : AppColors.borderDark,
+                                                ),
+                                              ),
+                                              child: Text(
+                                                pl.$2,
+                                                style: TextStyle(
+                                                  fontSize: 10.5,
+                                                  fontWeight: FontWeight.w600,
+                                                  color: autoPostVideoPlatform == pl.$1 ? AppColors.accent : AppColors.textBody,
+                                                ),
+                                              ),
+                                            ),
+                                          ),
+                                        const SizedBox(width: 8),
+                                        for (final tg in [
+                                          ('auto', 'Chạy: Tự động'),
+                                          ('device', 'Chạy: LDPlayer'),
+                                          ('browser', 'Chạy: Browser'),
+                                        ])
+                                          InkWell(
+                                            onTap: () => setDialogState(() => autoPostVideoExecutionTarget = tg.$1),
+                                            borderRadius: BorderRadius.circular(4),
+                                            child: Container(
+                                              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+                                              decoration: BoxDecoration(
+                                                color: autoPostVideoExecutionTarget == tg.$1
+                                                    ? AppColors.accentCyan.withValues(alpha: 0.16)
+                                                    : AppColors.sidebarBg,
+                                                borderRadius: BorderRadius.circular(4),
+                                                border: Border.all(
+                                                  color: autoPostVideoExecutionTarget == tg.$1
+                                                      ? AppColors.accentCyan
+                                                      : AppColors.borderDark,
+                                                ),
+                                              ),
+                                              child: Text(
+                                                tg.$2,
+                                                style: TextStyle(
+                                                  fontSize: 10.5,
+                                                  fontWeight: FontWeight.w600,
+                                                  color: autoPostVideoExecutionTarget == tg.$1
+                                                      ? AppColors.accentCyan
+                                                      : AppColors.textBody,
+                                                ),
+                                              ),
+                                            ),
+                                          ),
+                                      ],
+                                    ),
+                                    const SizedBox(height: 8),
+                                    TextField(
+                                      controller: autoPostVideoCaptionCtrl,
+                                      minLines: 1,
+                                      maxLines: 2,
+                                      style: const TextStyle(fontSize: 11.5, color: AppColors.textWhite),
+                                      decoration: const InputDecoration(
+                                        contentPadding: EdgeInsets.all(8),
+                                        hintText: 'Mẫu caption (hỗ trợ {filename}, hoặc kèm file .txt cùng tên video)...',
+                                        hintStyle: TextStyle(fontSize: 10.5, color: AppColors.textDim),
+                                      ),
+                                    ),
+                                    const SizedBox(height: 4),
+                                    Row(
+                                      children: [
+                                        Checkbox(
+                                          value: autoPostVideoMoveDone,
+                                          onChanged: (v) => setDialogState(() => autoPostVideoMoveDone = v ?? true),
+                                          visualDensity: VisualDensity.compact,
+                                        ),
+                                        const Expanded(
+                                          child: Text(
+                                            'Chuyển video đã đăng xong vào thư mục con da_dang/',
+                                            style: TextStyle(fontSize: 10.5, color: AppColors.textBody),
+                                          ),
+                                        ),
+                                      ],
+                                    ),
+                                  ],
+                                ],
+                              ),
+                            ),
+                            const SizedBox(height: 12),
                             // Gắn profile của trình duyệt hệ thống cho nhân vật
                             Container(
                               padding: const EdgeInsets.all(12),
@@ -3429,6 +3650,16 @@ class _ProfilesScreenState extends State<ProfilesScreen> {
                                     autoReplyMaxPerRun: (int.tryParse(autoReplyMaxCtrl.text.trim()) ??
                                             currentP.autoReplyMaxPerRun)
                                         .clamp(1, 50),
+                                    autoPostVideoEnabled: autoPostVideoEnabled,
+                                    videoWatchFolder: videoWatchFolderCtrl.text.trim().isNotEmpty
+                                        ? videoWatchFolderCtrl.text.trim()
+                                        : null,
+                                    autoPostVideoPlatform: autoPostVideoPlatform,
+                                    autoPostVideoExecutionTarget: autoPostVideoExecutionTarget,
+                                    autoPostVideoCaptionTemplate: autoPostVideoCaptionCtrl.text.trim().isNotEmpty
+                                        ? autoPostVideoCaptionCtrl.text.trim()
+                                        : null,
+                                    autoPostVideoMoveDone: autoPostVideoMoveDone,
                                   );
 
                                   setDialogState(() {
@@ -3437,6 +3668,11 @@ class _ProfilesScreenState extends State<ProfilesScreen> {
 
                                   try {
                                     await _personaService.updatePersona(updated);
+                                    if (updated.autoPostVideoEnabled) {
+                                      AutoVideoUploadService().startWatchingForPersona(updated, scanImmediately: false);
+                                    } else {
+                                      AutoVideoUploadService().stopWatchingForPersona(updated.effectiveEntryKey);
+                                    }
                                     unawaited(_socks5Service.refreshRuntimeStates());
                                     if (mounted) {
                                       setState(() {
@@ -4383,6 +4619,56 @@ class _ProfilesScreenState extends State<ProfilesScreen> {
                                   ),
                                 );
                               }(),
+                              const SizedBox(width: 4),
+                              () {
+                                final videoSvc = context.watch<AutoVideoUploadService>();
+                                final vState = videoSvc.stateFor(persona.effectiveEntryKey);
+                                final isWatching = vState.isWatching;
+                                final isVidEnabled = persona.autoPostVideoEnabled;
+                                final Color vColor = isWatching
+                                    ? AppColors.accent
+                                    : (isVidEnabled ? AppColors.primaryLight : AppColors.accentCyan);
+                                return Tooltip(
+                                  message: isWatching
+                                      ? 'Đang theo dõi thư mục thả video (${vState.statusMessage}) — Bấm để mở thư mục / xem lịch sử'
+                                      : (isVidEnabled
+                                          ? 'Thư mục tự động đăng video (Đã bật) — Bấm để quản lý hoặc đăng ngay'
+                                          : 'Thư mục thả video tự động cho ${persona.name}'),
+                                  child: InkWell(
+                                    onTap: () => showAutoVideoUploadDialog(
+                                      context,
+                                      persona: persona,
+                                      onPersonaUpdated: (updated) {
+                                        if (mounted) {
+                                          setState(() {
+                                            _personas[updated.effectiveEntryKey] = updated;
+                                          });
+                                        }
+                                      },
+                                    ),
+                                    borderRadius: BorderRadius.circular(4),
+                                    child: Container(
+                                      width: 26,
+                                      height: 26,
+                                      alignment: Alignment.center,
+                                      decoration: BoxDecoration(
+                                        color: vColor.withValues(alpha: isWatching ? 0.24 : 0.12),
+                                        borderRadius: BorderRadius.circular(4),
+                                        border: Border.all(
+                                          color: vColor.withValues(alpha: isWatching ? 0.75 : 0.35),
+                                        ),
+                                      ),
+                                      child: vState.isUploading
+                                          ? SizedBox(
+                                              width: 12,
+                                              height: 12,
+                                              child: CircularProgressIndicator(strokeWidth: 1.6, color: vColor),
+                                            )
+                                          : Icon(Icons.video_library_rounded, size: 14, color: vColor),
+                                    ),
+                                  ),
+                                );
+                              }(),
                               if (persona.phoneNumber != null && persona.phoneNumber!.isNotEmpty) ...[
                                 const SizedBox(width: 4),
                                 Tooltip(
@@ -4645,6 +4931,9 @@ class _ProfilesScreenState extends State<ProfilesScreen> {
                                 if (persona != null && persona.autoReplyCommentEnabled) {
                                   AutoReplyCommentService().startMonitoringForPersona(persona, runImmediately: false);
                                 }
+                                if (persona != null && persona.autoPostVideoEnabled) {
+                                  AutoVideoUploadService().startWatchingForPersona(persona, scanImmediately: true);
+                                }
                                 if (mounted) {
                                   AppToast.success(
                                     context,
@@ -4838,6 +5127,9 @@ class _ProfilesScreenState extends State<ProfilesScreen> {
                                 );
                                 if (currentP != null && currentP.autoReplyCommentEnabled) {
                                   AutoReplyCommentService().startMonitoringForPersona(currentP, runImmediately: false);
+                                }
+                                if (currentP != null && currentP.autoPostVideoEnabled) {
+                                  AutoVideoUploadService().startWatchingForPersona(currentP, scanImmediately: true);
                                 }
                                 if (mounted) {
                                   AppToast.success(

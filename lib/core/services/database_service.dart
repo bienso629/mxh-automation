@@ -12,6 +12,7 @@ import '../../models/clicker_knowledge_model.dart';
 import '../../models/comment_reply_log_model.dart';
 import '../../models/persona_profile_model.dart';
 import '../../models/schedule_task_model.dart';
+import '../../models/video_upload_log_model.dart';
 import 'encryption_service.dart';
 import 'storage_service.dart';
 
@@ -352,6 +353,48 @@ class DatabaseService {
     } catch (_) {}
     try {
       await _db!.execute('ALTER TABLE persona_profiles ADD COLUMN auto_reply_max_per_run INTEGER DEFAULT 5');
+    } catch (_) {}
+    try {
+      await _db!.execute('ALTER TABLE persona_profiles ADD COLUMN auto_post_video_enabled INTEGER DEFAULT 0');
+    } catch (_) {}
+    try {
+      await _db!.execute('ALTER TABLE persona_profiles ADD COLUMN video_watch_folder TEXT');
+    } catch (_) {}
+    try {
+      await _db!.execute("ALTER TABLE persona_profiles ADD COLUMN auto_post_video_platform TEXT DEFAULT 'facebook'");
+    } catch (_) {}
+    try {
+      await _db!.execute("ALTER TABLE persona_profiles ADD COLUMN auto_post_video_execution_target TEXT DEFAULT 'auto'");
+    } catch (_) {}
+    try {
+      await _db!.execute('ALTER TABLE persona_profiles ADD COLUMN auto_post_video_caption_template TEXT');
+    } catch (_) {}
+    try {
+      await _db!.execute('ALTER TABLE persona_profiles ADD COLUMN auto_post_video_move_done INTEGER DEFAULT 1');
+    } catch (_) {}
+
+    // Bảng lưu lịch sử & chống trùng cho tính năng tự động đăng video từ thư mục theo từng profile
+    await _db!.execute('''
+      CREATE TABLE IF NOT EXISTS video_upload_logs (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        persona_key TEXT NOT NULL,
+        persona_name TEXT NOT NULL,
+        platform TEXT DEFAULT 'facebook',
+        execution_mode TEXT DEFAULT 'device',
+        file_path TEXT NOT NULL,
+        file_name TEXT NOT NULL,
+        file_fingerprint TEXT NOT NULL,
+        caption TEXT DEFAULT '',
+        status TEXT NOT NULL,
+        evidence TEXT,
+        error_note TEXT,
+        created_at TEXT DEFAULT CURRENT_TIMESTAMP
+      )
+    ''');
+    try {
+      await _db!.execute(
+        'CREATE INDEX IF NOT EXISTS idx_video_upload_persona_fp ON video_upload_logs(persona_key, file_fingerprint)',
+      );
     } catch (_) {}
 
     // Bảng lưu lịch sử & chống trùng cho tính năng tự động trả lời bình luận theo từng profile
@@ -1000,6 +1043,22 @@ class DatabaseService {
                     ? (r['auto_reply_max_per_run'] as num).toInt()
                     : (int.tryParse(r['auto_reply_max_per_run']?.toString() ?? '') ?? 5))
                 .clamp(1, 50),
+            autoPostVideoEnabled: r['auto_post_video_enabled'] == 1,
+            videoWatchFolder: (r['video_watch_folder'] != null && r['video_watch_folder'].toString().isNotEmpty)
+                ? _enc.decryptValue(r['video_watch_folder'].toString())
+                : null,
+            autoPostVideoPlatform: (r['auto_post_video_platform']?.toString().trim().isNotEmpty == true)
+                ? r['auto_post_video_platform'].toString().trim()
+                : 'facebook',
+            autoPostVideoExecutionTarget: (r['auto_post_video_execution_target']?.toString().trim().isNotEmpty == true)
+                ? r['auto_post_video_execution_target'].toString().trim()
+                : 'auto',
+            autoPostVideoCaptionTemplate: (r['auto_post_video_caption_template'] != null &&
+                    r['auto_post_video_caption_template'].toString().isNotEmpty)
+                ? _enc.decryptValue(r['auto_post_video_caption_template'].toString())
+                : null,
+            autoPostVideoMoveDone:
+                r['auto_post_video_move_done'] == null ? true : r['auto_post_video_move_done'] == 1,
           );
         }
       }
@@ -1080,6 +1139,17 @@ class DatabaseService {
             : null,
         'auto_reply_interval_minutes': profile.autoReplyIntervalMinutes.clamp(1, 1440),
         'auto_reply_max_per_run': profile.autoReplyMaxPerRun.clamp(1, 50),
+        'auto_post_video_enabled': profile.autoPostVideoEnabled ? 1 : 0,
+        'video_watch_folder': (profile.videoWatchFolder != null && profile.videoWatchFolder!.trim().isNotEmpty)
+            ? _enc.encryptValue(profile.videoWatchFolder!.trim())
+            : null,
+        'auto_post_video_platform': profile.autoPostVideoPlatform,
+        'auto_post_video_execution_target': profile.autoPostVideoExecutionTarget,
+        'auto_post_video_caption_template': (profile.autoPostVideoCaptionTemplate != null &&
+                profile.autoPostVideoCaptionTemplate!.trim().isNotEmpty)
+            ? _enc.encryptValue(profile.autoPostVideoCaptionTemplate!.trim())
+            : null,
+        'auto_post_video_move_done': profile.autoPostVideoMoveDone ? 1 : 0,
         'updated_at': DateTime.now().toIso8601String(),
       };
       await db.insert(
@@ -1168,6 +1238,17 @@ class DatabaseService {
                 : null,
             'auto_reply_interval_minutes': p.autoReplyIntervalMinutes.clamp(1, 1440),
             'auto_reply_max_per_run': p.autoReplyMaxPerRun.clamp(1, 50),
+            'auto_post_video_enabled': p.autoPostVideoEnabled ? 1 : 0,
+            'video_watch_folder': (p.videoWatchFolder != null && p.videoWatchFolder!.trim().isNotEmpty)
+                ? _enc.encryptValue(p.videoWatchFolder!.trim())
+                : null,
+            'auto_post_video_platform': p.autoPostVideoPlatform,
+            'auto_post_video_execution_target': p.autoPostVideoExecutionTarget,
+            'auto_post_video_caption_template': (p.autoPostVideoCaptionTemplate != null &&
+                    p.autoPostVideoCaptionTemplate!.trim().isNotEmpty)
+                ? _enc.encryptValue(p.autoPostVideoCaptionTemplate!.trim())
+                : null,
+            'auto_post_video_move_done': p.autoPostVideoMoveDone ? 1 : 0,
             'updated_at': DateTime.now().toIso8601String(),
           },
           conflictAlgorithm: ConflictAlgorithm.replace,
@@ -1566,6 +1647,65 @@ class DatabaseService {
         await db.delete('comment_reply_logs', where: 'persona_key = ?', whereArgs: [personaKey.trim()]);
       } else {
         await db.delete('comment_reply_logs');
+      }
+    } catch (_) {}
+  }
+
+  // ================= AUTO VIDEO UPLOAD LOGS CRUD =================
+
+  Future<bool> hasUploadedVideo(String personaKey, String fileFingerprint) async {
+    try {
+      final db = await _getDb();
+      final rows = await db.query(
+        'video_upload_logs',
+        columns: ['id'],
+        where: "persona_key = ? AND file_fingerprint = ? AND status = 'posted'",
+        whereArgs: [personaKey.trim(), fileFingerprint.trim()],
+        limit: 1,
+      );
+      return rows.isNotEmpty;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  Future<int> insertVideoUploadLog(VideoUploadLog log) async {
+    try {
+      final db = await _getDb();
+      return await db.insert('video_upload_logs', log.toMap());
+    } catch (e) {
+      debugPrint('Lỗi insertVideoUploadLog: $e');
+      return -1;
+    }
+  }
+
+  Future<List<VideoUploadLog>> getVideoUploadLogs({
+    String? personaKey,
+    int limit = 100,
+  }) async {
+    try {
+      final db = await _getDb();
+      final hasKey = personaKey != null && personaKey.trim().isNotEmpty;
+      final rows = await db.query(
+        'video_upload_logs',
+        where: hasKey ? 'persona_key = ?' : null,
+        whereArgs: hasKey ? [personaKey.trim()] : null,
+        orderBy: 'created_at DESC, id DESC',
+        limit: limit,
+      );
+      return rows.map((r) => VideoUploadLog.fromMap(r)).toList();
+    } catch (_) {
+      return [];
+    }
+  }
+
+  Future<void> clearVideoUploadLogs({String? personaKey}) async {
+    try {
+      final db = await _getDb();
+      if (personaKey != null && personaKey.trim().isNotEmpty) {
+        await db.delete('video_upload_logs', where: 'persona_key = ?', whereArgs: [personaKey.trim()]);
+      } else {
+        await db.delete('video_upload_logs');
       }
     } catch (_) {}
   }
