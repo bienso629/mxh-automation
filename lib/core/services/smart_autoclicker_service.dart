@@ -6,6 +6,7 @@ import '../../models/clicker_knowledge_model.dart';
 import 'adb_manager_service.dart';
 import 'app_update_service.dart';
 import 'database_service.dart';
+import 'ldplayer_adb_discovery.dart';
 import 'local_config_service.dart';
 import 'smart_live_comment_service.dart';
 import 'smart_scenario_builder_service.dart';
@@ -403,32 +404,74 @@ class SmartAutoClickerService {
     return null;
   }
 
-  /// Liệt kê toàn bộ package Smart-AutoClicker đang cài trên thiết bị theo thứ tự ưu tiên.
-  Future<List<String>> listInstalledPackages({
+  /// Phân giải serial ADB thực sự đang phản hồi (xử lý đặc thù LDPlayer clone lệch giữa `emulator-5556` và `127.0.0.1:5557`).
+  Future<String> resolveReachableSerial({
     required String adbExe,
     required String serial,
-    String? preferPackage,
   }) async {
-    final res = await _runCommand(adbExe, [
-      '-s',
-      serial,
-      'shell',
-      'pm',
-      'list',
-      'packages',
-      'com.buzbuz.smartautoclicker',
-    ]);
-    if (res.exitCode != 0) return const [];
+    final clean = serial.trim();
+    if (clean.isEmpty) return clean;
+    final online = await listOnlineAdbDevices(adbExeOverride: adbExe);
+    if (online.isEmpty || online.contains(clean)) {
+      return clean;
+    }
 
-    final packages = res.stdout
-        .toString()
-        .split(RegExp(r'\r?\n'))
-        .map((line) => line.replaceFirst('package:', '').trim())
-        .where((pkg) => pkg.isNotEmpty)
-        .toSet();
+    final ldIdx = LdPlayerAdbParser.inferLdPlayerIndexFromSerial(clean);
+    if (ldIdx == null) return clean;
 
+    final emuAlias = LdPlayerAdbParser.ldPlayerEmulatorSerial(ldIdx);
+    final tcpAlias = LdPlayerAdbParser.ldPlayerTcpSerial(ldIdx);
+    final localAlias = 'localhost:${5555 + ldIdx * 2}';
+    for (final alias in [emuAlias, tcpAlias, localAlias]) {
+      if (online.contains(alias)) {
+        return alias;
+      }
+    }
+
+    // Thử kết nối lại cổng TCP ADB tương ứng của máy ảo LDPlayer clone
+    try {
+      await _runCommand(adbExe, ['connect', tcpAlias]);
+      final refreshed = await listOnlineAdbDevices(adbExeOverride: adbExe);
+      for (final alias in [clean, emuAlias, tcpAlias, localAlias]) {
+        if (refreshed.contains(alias)) {
+          return alias;
+        }
+      }
+    } catch (_) {}
+
+    return clean;
+  }
+
+  static bool _isTransientAdbOrPmOutput(String output) {
+    final low = output.toLowerCase();
+    return low.contains("can't find service: package") ||
+        low.contains('service package not found') ||
+        low.contains('device offline') ||
+        low.contains('not found') ||
+        low.contains('daemon not running') ||
+        low.contains('protocol fault') ||
+        low.contains('closed');
+  }
+
+  static bool _isInstallConflictOutput(String output) {
+    final up = output.toUpperCase();
+    return up.contains('INSTALL_FAILED_UPDATE_INCOMPATIBLE') ||
+        up.contains('INSTALL_FAILED_ALREADY_EXISTS') ||
+        up.contains('INSTALL_FAILED_VERSION_DOWNGRADE') ||
+        up.contains('INSTALL_FAILED_SHARED_USER_INCOMPATIBLE') ||
+        up.contains('SIGNATURES DO NOT MATCH') ||
+        up.contains('EXISTING_PACKAGE');
+  }
+
+  static bool _isUnsupportedInstallOptionOutput(String output) {
+    final low = output.toLowerCase();
+    return low.contains('unknown option') ||
+        low.contains('invalid option') ||
+        low.contains('illegal option');
+  }
+
+  static List<String> _orderCandidatePackages(Set<String> packages, String? preferPackage) {
     if (packages.isEmpty) return const [];
-
     final ordered = <String>[];
     void addIfPresent(String? pkg) {
       if (pkg != null && packages.contains(pkg) && !ordered.contains(pkg)) {
@@ -445,16 +488,132 @@ class SmartAutoClickerService {
     return ordered;
   }
 
+  /// Liệt kê toàn bộ package Smart-AutoClicker đang cài trên thiết bị theo thứ tự ưu tiên.
+  /// Hỗ trợ fallback nhiều tầng (`pm list packages` -> `pm path` -> `pm list packages -u` -> `query-receivers`)
+  /// để không bao giờ bỏ sót ứng dụng đã cài sẵn trên máy ảo LDPlayer clone.
+  Future<List<String>> listInstalledPackages({
+    required String adbExe,
+    required String serial,
+    String? preferPackage,
+    Duration transientRetryDelay = const Duration(milliseconds: 900),
+  }) async {
+    final packages = <String>{};
+
+    // Tầng 1: `pm list packages com.buzbuz.smartautoclicker` (có retry ngắn nếu PackageManagerService mới boot chưa sẵn sàng)
+    for (int attempt = 0; attempt < 3; attempt++) {
+      final res = await _runCommand(adbExe, [
+        '-s',
+        serial,
+        'shell',
+        'pm',
+        'list',
+        'packages',
+        'com.buzbuz.smartautoclicker',
+      ]);
+      final stdoutStr = res.stdout.toString();
+      final combined = '$stdoutStr\n${res.stderr}';
+      if (res.exitCode == 0) {
+        for (final line in stdoutStr.split(RegExp(r'\r?\n'))) {
+          final trimmed = line.trim();
+          if (!trimmed.startsWith('package:')) continue;
+          final pkg = trimmed.replaceFirst('package:', '').trim();
+          if (pkg.isNotEmpty) packages.add(pkg);
+        }
+        if (packages.isNotEmpty) {
+          return _orderCandidatePackages(packages, preferPackage);
+        }
+        break;
+      }
+      if (attempt < 2 && _isTransientAdbOrPmOutput(combined)) {
+        await Future<void>.delayed(transientRetryDelay);
+        continue;
+      }
+      break;
+    }
+
+    // Tầng 2: Hỏi trực tiếp `pm path` từng gói chuẩn (ổn định hơn `pm list packages <filter>` trên một số bản LDPlayer Android 7/9)
+    for (final candidate in [
+      if (preferPackage != null && preferPackage.trim().isNotEmpty) preferPackage.trim(),
+      debugPackageName,
+      releasePackageName,
+    ]) {
+      final pathRes = await _runCommand(adbExe, [
+        '-s',
+        serial,
+        'shell',
+        'pm',
+        'path',
+        candidate,
+      ]);
+      if (pathRes.exitCode == 0 && pathRes.stdout.toString().contains('package:/')) {
+        packages.add(candidate);
+      }
+    }
+    if (packages.isNotEmpty) {
+      return _orderCandidatePackages(packages, preferPackage);
+    }
+
+    // Tầng 3: Kiểm tra cả gói bị ẩn/tắt cho user 0 sau khi clone LDPlayer (`pm list packages -u` & `cmd package list packages`)
+    for (final cmdArgs in [
+      ['-s', serial, 'shell', 'pm', 'list', 'packages', '-u', 'com.buzbuz.smartautoclicker'],
+      ['-s', serial, 'shell', 'cmd', 'package', 'list', 'packages', 'com.buzbuz.smartautoclicker'],
+    ]) {
+      final altRes = await _runCommand(adbExe, cmdArgs);
+      if (altRes.exitCode != 0) continue;
+      for (final line in altRes.stdout.toString().split(RegExp(r'\r?\n'))) {
+        final trimmed = line.trim();
+        if (!trimmed.startsWith('package:')) continue;
+        final pkg = trimmed.replaceFirst('package:', '').trim();
+        if (pkg.isNotEmpty) {
+          packages.add(pkg);
+          // Nếu gói đang bị tắt hoặc chưa gắn cho user 0 sau clone -> khôi phục nhẹ nhàng
+          try {
+            await _runCommand(adbExe, ['-s', serial, 'shell', 'cmd', 'package', 'install-existing', pkg]);
+            await _runCommand(adbExe, ['-s', serial, 'shell', 'pm', 'enable', pkg]);
+          } catch (_) {}
+        }
+      }
+      if (packages.isNotEmpty) {
+        return _orderCandidatePackages(packages, preferPackage);
+      }
+    }
+
+    // Tầng 4: Dò theo BroadcastReceiver Remote Bridge (bắt được cả bản đổi tên package ID nếu có)
+    for (final qArgs in [
+      ['-s', serial, 'shell', 'cmd', 'package', 'query-receivers', '--brief', '-a', actionListScenarios],
+      ['-s', serial, 'shell', 'pm', 'query-receivers', '--brief', '-a', actionListScenarios],
+    ]) {
+      final qRes = await _runCommand(adbExe, qArgs);
+      if (qRes.exitCode != 0) continue;
+      for (final line in qRes.stdout.toString().split(RegExp(r'\r?\n'))) {
+        final trimmed = line.trim();
+        if (!trimmed.contains('/')) continue;
+        final slashIdx = trimmed.indexOf('/');
+        final pkg = trimmed.substring(0, slashIdx).trim();
+        if (pkg.isNotEmpty && !pkg.contains(' ') && pkg.contains('.')) {
+          packages.add(pkg);
+        }
+      }
+      if (packages.isNotEmpty) {
+        return _orderCandidatePackages(packages, preferPackage);
+      }
+    }
+
+    return const [];
+  }
+
   /// Tự động phát hiện package Smart-AutoClicker đã cài trên thiết bị (ưu tiên bản có sẵn ADB Remote Bridge).
   Future<String?> detectInstalledPackage({
     required String adbExe,
     required String serial,
     String? preferPackage,
+    Duration transientRetryDelay = const Duration(milliseconds: 900),
   }) async {
     final ordered = await listInstalledPackages(
       adbExe: adbExe,
       serial: serial,
       preferPackage: preferPackage,
+      transientRetryDelay: transientRetryDelay,
     );
     if (ordered.isEmpty) return null;
     if (ordered.length == 1) return ordered.first;
@@ -488,9 +647,34 @@ class SmartAutoClickerService {
       'package',
       packageName,
     ]);
-    if (res.exitCode != 0) return false;
-    final out = res.stdout.toString();
-    return out.contains('RemoteControlReceiver') || out.contains(actionListScenarios);
+    if (res.exitCode == 0) {
+      final out = res.stdout.toString();
+      if (out.contains('RemoteControlReceiver') ||
+          out.contains(actionListScenarios) ||
+          out.contains('com.buzbuz.smartautoclicker.remote.')) {
+        return true;
+      }
+    }
+
+    // Fallback cho bản LDPlayer Android có `dumpsys package` bị cắt ngắn: hỏi trực tiếp resolver của Remote Bridge
+    final qRes = await _runCommand(adbExe, [
+      '-s',
+      serial,
+      'shell',
+      'cmd',
+      'package',
+      'query-receivers',
+      '--brief',
+      '-a',
+      actionListScenarios,
+    ]);
+    if (qRes.exitCode == 0) {
+      final qOut = qRes.stdout.toString();
+      if (qOut.contains('$packageName/') || qOut.contains('RemoteControlReceiver')) {
+        return true;
+      }
+    }
+    return false;
   }
 
   /// Kiểm tra xem bản Smart-AutoClicker đang cài có hỗ trợ cầu nối đọc cây UI & gõ UTF-8 native
@@ -533,25 +717,161 @@ class SmartAutoClickerService {
     return int.tryParse(match.group(1)!);
   }
 
+  /// Cài đặt APK chịu lỗi cao cho LDPlayer / Android:
+  /// 1. Thử `adb install -r -d -g` (fallback `-r` nếu Android cũ không hỗ trợ `-g`/`-d`).
+  /// 2. Nếu lỗi xung đột chữ ký / đã tồn tại trên máy clone: kiểm tra xem bản cài sẵn đã có Remote Bridge chưa -> tái sử dụng luôn (giữ nguyên kịch bản); chỉ gỡ bản cũ không có Remote Bridge rồi cài lại.
+  /// 3. Nếu `adb install` lỗi đường truyền streaming trên LDPlayer -> fallback sang `adb push` + `pm install`.
+  Future<String> _installApkResilient({
+    required String adbExe,
+    required String serial,
+    required String apkPath,
+    String? existingNonBridgePkg,
+    void Function(String status)? onStatus,
+    Duration transientRetryDelay = const Duration(milliseconds: 900),
+  }) async {
+    final apkNameLower = p.basename(apkPath).toLowerCase();
+    final preferPkg = (apkNameLower.contains('debug') || apkNameLower.contains('nguoi-dan-duong'))
+        ? debugPackageName
+        : releasePackageName;
+
+    Future<({bool ok, String output})> runAdbInstall(List<String> flags) async {
+      final r = await _runCommand(adbExe, ['-s', serial, 'install', ...flags, apkPath]);
+      final out = '${r.stdout}\n${r.stderr}'.trim();
+      final ok = r.exitCode == 0 && !out.contains('Failure');
+      return (ok: ok, output: out);
+    }
+
+    Future<({bool ok, String output})> runPushAndPmInstall() async {
+      const remoteTmp = '/data/local/tmp/nguoi_dan_duong_install.apk';
+      onStatus?.call('Thử cài $displayAppName qua đường dẫn cục bộ trên $serial (chế độ tương thích LDPlayer)...');
+      final pushRes = await _runCommand(adbExe, ['-s', serial, 'push', apkPath, remoteTmp]);
+      if (pushRes.exitCode != 0) {
+        return (ok: false, output: '${pushRes.stdout}\n${pushRes.stderr}'.trim());
+      }
+      try {
+        var pmRes = await _runCommand(adbExe, ['-s', serial, 'shell', 'pm', 'install', '-r', '-d', '-g', remoteTmp]);
+        var pmOut = '${pmRes.stdout}\n${pmRes.stderr}'.trim();
+        if ((pmRes.exitCode != 0 || pmOut.contains('Failure')) && _isUnsupportedInstallOptionOutput(pmOut)) {
+          pmRes = await _runCommand(adbExe, ['-s', serial, 'shell', 'pm', 'install', '-r', remoteTmp]);
+          pmOut = '${pmRes.stdout}\n${pmRes.stderr}'.trim();
+        }
+        final ok = pmRes.exitCode == 0 && !pmOut.contains('Failure');
+        return (ok: ok, output: pmOut);
+      } finally {
+        try {
+          await _runCommand(adbExe, ['-s', serial, 'shell', 'rm', '-f', remoteTmp]);
+        } catch (_) {}
+      }
+    }
+
+    Future<String?> tryReuseAlreadyWorkingPackage() async {
+      final detected = await detectInstalledPackage(
+        adbExe: adbExe,
+        serial: serial,
+        preferPackage: preferPkg,
+        transientRetryDelay: transientRetryDelay,
+      );
+      if (detected != null) {
+        final hasBridge = await hasRemoteBridgeInstalled(
+          adbExe: adbExe,
+          serial: serial,
+          packageName: detected,
+        );
+        if (hasBridge) {
+          onStatus?.call('Đã phát hiện $displayAppName ($detected) cài sẵn có Remote Bridge trên $serial — dùng trực tiếp, không cài đè.');
+          return detected;
+        }
+      }
+      return null;
+    }
+
+    onStatus?.call('Đang cài đặt $displayAppName (${p.basename(apkPath)}) lên $serial...');
+    var attempt = await runAdbInstall(['-r', '-d', '-g']);
+    if (!attempt.ok && _isUnsupportedInstallOptionOutput(attempt.output)) {
+      attempt = await runAdbInstall(['-r']);
+    }
+
+    // Nếu gặp lỗi xung đột chữ ký / đã tồn tại trên máy clone:
+    if (!attempt.ok && _isInstallConflictOutput(attempt.output)) {
+      final reusable = await tryReuseAlreadyWorkingPackage();
+      if (reusable != null) return reusable;
+
+      // Chỉ gỡ khi chắc chắn bản xung đột KHÔNG có Remote Bridge
+      final toUninstall = <String>{
+        if (existingNonBridgePkg != null && existingNonBridgePkg.isNotEmpty) existingNonBridgePkg,
+        preferPkg,
+      };
+      onStatus?.call('Gỡ bản $displayAppName cũ xung đột chữ ký trên $serial rồi cài lại sạch...');
+      for (final pkg in toUninstall) {
+        try {
+          await _runCommand(adbExe, ['-s', serial, 'uninstall', pkg]);
+        } catch (_) {}
+      }
+      attempt = await runAdbInstall(['-r', '-d', '-g']);
+      if (!attempt.ok && _isUnsupportedInstallOptionOutput(attempt.output)) {
+        attempt = await runAdbInstall(['-r']);
+      }
+    }
+
+    // Nếu `adb install` vẫn lỗi (streaming / broken pipe đặc thù LDPlayer) -> fallback push + pm install
+    if (!attempt.ok) {
+      final pmAttempt = await runPushAndPmInstall();
+      if (pmAttempt.ok) {
+        attempt = pmAttempt;
+      } else if (_isInstallConflictOutput(pmAttempt.output)) {
+        final reusable = await tryReuseAlreadyWorkingPackage();
+        if (reusable != null) return reusable;
+        attempt = pmAttempt;
+      } else {
+        // Kiểm tra lần cuối xem gói đã tồn tại sẵn có Remote Bridge không trước khi báo lỗi
+        final reusable = await tryReuseAlreadyWorkingPackage();
+        if (reusable != null) return reusable;
+        throw Exception('Cài đặt $displayAppName APK thất bại trên $serial: ${attempt.output.isNotEmpty ? attempt.output : pmAttempt.output}');
+      }
+    }
+
+    for (int check = 0; check < 2; check++) {
+      final installedPkg = await detectInstalledPackage(
+        adbExe: adbExe,
+        serial: serial,
+        preferPackage: preferPkg,
+        transientRetryDelay: transientRetryDelay,
+      );
+      if (installedPkg != null) return installedPkg;
+      if (check == 0) {
+        await Future<void>.delayed(transientRetryDelay);
+      }
+    }
+    throw Exception('Đã chạy adb install nhưng không tìm thấy package $displayAppName trên $serial.');
+  }
+
   /// Đảm bảo thiết bị đã cài bản Người dẫn đường (Smart-AutoClicker) có Remote Bridge và thương hiệu mới nhất.
+  /// Nếu thiết bị (đặc biệt là máy ảo LDPlayer clone) đã cài sẵn bản có Remote Bridge thì dùng ngay và KHÔNG báo lỗi cài đè.
   Future<String> ensureInstalled({
     required String adbExe,
     required String serial,
     String? apkPathOverride,
     bool requireUiTreeBridge = false,
     void Function(String status)? onStatus,
+    Duration transientRetryDelay = const Duration(milliseconds: 900),
   }) async {
-    final existingPkg = await detectInstalledPackage(adbExe: adbExe, serial: serial);
+    final effectiveSerial = await resolveReachableSerial(adbExe: adbExe, serial: serial);
+    final existingPkg = await detectInstalledPackage(
+      adbExe: adbExe,
+      serial: effectiveSerial,
+      transientRetryDelay: transientRetryDelay,
+    );
+    bool existingHasBridge = false;
     if (existingPkg != null) {
-      final hasBridge = await hasRemoteBridgeInstalled(
+      existingHasBridge = await hasRemoteBridgeInstalled(
         adbExe: adbExe,
-        serial: serial,
+        serial: effectiveSerial,
         packageName: existingPkg,
       );
-      if (hasBridge) {
+      if (existingHasBridge) {
         final installedVer = await readInstalledVersionCode(
           adbExe: adbExe,
-          serial: serial,
+          serial: effectiveSerial,
           packageName: existingPkg,
         );
         final needsBrandUpgrade =
@@ -561,17 +881,18 @@ class SmartAutoClickerService {
         if (requireUiTreeBridge) {
           final hasUiBridge = await hasUiTreeBridgeInstalled(
             adbExe: adbExe,
-            serial: serial,
+            serial: effectiveSerial,
             packageName: existingPkg,
           );
           needsUiBridgeUpgrade = !hasUiBridge;
         }
 
         if (!needsBrandUpgrade && !needsUiBridgeUpgrade) {
+          onStatus?.call('Thiết bị $effectiveSerial đã cài sẵn $displayAppName ($existingPkg) — bỏ qua cài lại APK, chuyển sang cấp quyền ADB.');
           return existingPkg;
         }
 
-        // Nếu trên máy có bản APK mới hơn (hoặc tải được từ Google Drive) -> tự nâng cấp gọn gàng mà vẫn giữ nguyên kịch bản
+        // Nâng cấp tùy chọn (giữ an toàn tuyệt đối: nếu cài đè lỗi chữ ký/downgrade trên máy clone thì vẫn dùng bản hiện có!)
         String? newerApk;
         try {
           newerApk = await resolveOrDownloadApkPath(
@@ -589,6 +910,18 @@ class SmartAutoClickerService {
               ? 'Đang cập nhật ứng dụng $displayAppName (${p.basename(newerApk)}) với tên và biểu tượng mới...'
               : 'Đang nâng cấp $displayAppName (${p.basename(newerApk)}) hỗ trợ đọc UI & bình luận AI không ngắt phiên...',
         );
+        try {
+          return await _installApkResilient(
+            adbExe: adbExe,
+            serial: effectiveSerial,
+            apkPath: newerApk,
+            onStatus: onStatus,
+            transientRetryDelay: transientRetryDelay,
+          );
+        } catch (_) {
+          onStatus?.call('Giữ nguyên bản $displayAppName ($existingPkg) đã cài sẵn trên $effectiveSerial và tiếp tục cấp quyền ADB.');
+          return existingPkg;
+        }
       } else {
         onStatus?.call('Phát hiện bản $displayAppName cũ chưa có Remote Bridge, đang nâng cấp APK...');
       }
@@ -605,37 +938,18 @@ class SmartAutoClickerService {
         );
       }
       throw Exception(
-        'Chưa cài $displayAppName trên thiết bị $serial và không tìm thấy hoặc không tải được tệp APK từ Google Drive.',
+        'Chưa cài $displayAppName trên thiết bị $effectiveSerial và không tìm thấy hoặc không tải được tệp APK từ Google Drive.',
       );
     }
 
-    onStatus?.call('Đang cài đặt $displayAppName (${p.basename(apkPath)}) lên $serial...');
-    final installRes = await _runCommand(adbExe, [
-      '-s',
-      serial,
-      'install',
-      '-r',
-      '-g',
-      apkPath,
-    ]);
-    final installOut = '${installRes.stdout}\n${installRes.stderr}'.trim();
-    if (installRes.exitCode != 0 || installOut.contains('Failure')) {
-      throw Exception('Cài đặt $displayAppName APK thất bại trên $serial: $installOut');
-    }
-
-    final apkNameLower = p.basename(apkPath).toLowerCase();
-    final preferPkg = (apkNameLower.contains('debug') || apkNameLower.contains('nguoi-dan-duong'))
-        ? debugPackageName
-        : releasePackageName;
-    final installedPkg = await detectInstalledPackage(
+    return _installApkResilient(
       adbExe: adbExe,
-      serial: serial,
-      preferPackage: preferPkg,
+      serial: effectiveSerial,
+      apkPath: apkPath,
+      existingNonBridgePkg: existingHasBridge ? null : existingPkg,
+      onStatus: onStatus,
+      transientRetryDelay: transientRetryDelay,
     );
-    if (installedPkg == null) {
-      throw Exception('Đã chạy adb install nhưng không tìm thấy package $displayAppName trên $serial.');
-    }
-    return installedPkg;
   }
 
   /// Hợp nhất danh sách `enabled_accessibility_services` mà không xóa các dịch vụ đang bật khác.
@@ -680,6 +994,8 @@ class SmartAutoClickerService {
   }) async {
     onStatus?.call('Đang tự động cấp quyền Overlay, MediaProjection và Accessibility cho $packageName...');
 
+    // Đảm bảo gói ở trạng thái bật (một số máy ảo LDPlayer clone để gói ở trạng thái disabled/stopped)
+    await _runCommand(adbExe, ['-s', serial, 'shell', 'pm', 'enable', packageName]);
     await _runCommand(adbExe, ['-s', serial, 'shell', 'appops', 'set', packageName, 'SYSTEM_ALERT_WINDOW', 'allow']);
     await _runCommand(adbExe, ['-s', serial, 'shell', 'appops', 'set', packageName, 'PROJECT_MEDIA', 'allow']);
     await _runCommand(adbExe, ['-s', serial, 'shell', 'appops', 'set', packageName, 'ACCESS_RESTRICTED_SETTINGS', 'allow']);
@@ -2087,29 +2403,30 @@ class SmartAutoClickerService {
     final adbExe = (adbExeOverride != null && adbExeOverride.trim().isNotEmpty)
         ? adbExeOverride.trim()
         : await _adbManager.resolveAdbPath();
+    final effectiveSerial = await resolveReachableSerial(adbExe: adbExe, serial: serial);
 
+    String? pkg;
     try {
-      String? pkg;
       if (autoInstallAndGrant) {
         pkg = await ensureInstalled(
           adbExe: adbExe,
-          serial: serial,
+          serial: effectiveSerial,
           apkPathOverride: apkPathOverride,
           onStatus: onStatus,
         );
         await grantAllPermissions(
           adbExe: adbExe,
-          serial: serial,
+          serial: effectiveSerial,
           packageName: pkg,
           onStatus: onStatus,
         );
         await waitForAccessibilityReady(
           adbExe: adbExe,
-          serial: serial,
+          serial: effectiveSerial,
           packageName: pkg,
         );
       } else {
-        pkg = await detectInstalledPackage(adbExe: adbExe, serial: serial);
+        pkg = await detectInstalledPackage(adbExe: adbExe, serial: effectiveSerial);
       }
 
       if (pkg == null) {
@@ -2122,7 +2439,7 @@ class SmartAutoClickerService {
 
       final hasBridge = await hasRemoteBridgeInstalled(
         adbExe: adbExe,
-        serial: serial,
+        serial: effectiveSerial,
         packageName: pkg,
       );
       if (!hasBridge) {
@@ -2136,7 +2453,7 @@ class SmartAutoClickerService {
 
       final listStatus = await listScenarios(
         adbExe: adbExe,
-        serial: serial,
+        serial: effectiveSerial,
         packageName: pkg,
       );
       if (listStatus == null) {
@@ -2159,8 +2476,9 @@ class SmartAutoClickerService {
       );
     } catch (e) {
       return SmartAutoClickerDeviceReport(
-        installed: false,
+        installed: pkg != null,
         hasRemoteBridge: false,
+        packageName: pkg,
         error: e.toString(),
       );
     }
@@ -2204,6 +2522,7 @@ class SmartAutoClickerService {
     final adbExe = (adbExeOverride != null && adbExeOverride.trim().isNotEmpty)
         ? adbExeOverride.trim()
         : await _adbManager.resolveAdbPath();
+    serial = await resolveReachableSerial(adbExe: adbExe, serial: serial);
 
     final spec = SocialPlatformSpec.resolve(
       platformOrHint: '${scenarioName ?? ''} ${targetUrl ?? ''}',
@@ -3127,6 +3446,7 @@ class SmartAutoClickerService {
       final adbExe = (adbExeOverride != null && adbExeOverride.trim().isNotEmpty)
           ? adbExeOverride.trim()
           : await _adbManager.resolveAdbPath();
+      serial = await resolveReachableSerial(adbExe: adbExe, serial: serial);
 
       final pkg = await ensureInstalled(
         adbExe: adbExe,

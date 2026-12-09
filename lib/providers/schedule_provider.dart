@@ -1184,19 +1184,35 @@ class ScheduleProvider extends ChangeNotifier {
     } catch (_) {}
 
     while (DateTime.now().isBefore(deadline) && !isCancelled()) {
-      final serial = await _socks5Service.getRunningDeviceSerialForIp(
+      final rawSerial = await _socks5Service.getRunningDeviceSerialForIp(
         persona.ip,
         entryKey: persona.effectiveEntryKey,
       );
-      if (serial != null && serial.isNotEmpty) {
-        if (adbExe == null || adbExe.isEmpty) return serial;
+      if (rawSerial != null && rawSerial.isNotEmpty) {
+        if (adbExe == null || adbExe.isEmpty) return rawSerial;
+        final serial = await _smartAutoClickerService.resolveReachableSerial(
+          adbExe: adbExe,
+          serial: rawSerial,
+        );
         try {
           final bootRes = await Process.run(
             adbExe,
             ['-s', serial, 'shell', 'getprop', 'sys.boot_completed'],
           ).timeout(const Duration(seconds: 4));
           if (bootRes.stdout.toString().trim() == '1') {
-            return serial;
+            // Trên máy ảo LDPlayer clone mới khởi động, `sys.boot_completed=1` đôi khi xuất hiện sớm hơn `PackageManagerService` 2-4 giây.
+            // Kiểm tra nhanh `pm path android` để đảm bảo `pm` đã sẵn sàng nhận diện gói Người dẫn đường cài sẵn.
+            try {
+              final pmRes = await Process.run(
+                adbExe,
+                ['-s', serial, 'shell', 'pm', 'path', 'android'],
+              ).timeout(const Duration(seconds: 4));
+              if (pmRes.exitCode == 0 && pmRes.stdout.toString().contains('package:')) {
+                return serial;
+              }
+            } catch (_) {
+              return serial;
+            }
           }
         } catch (_) {}
       }

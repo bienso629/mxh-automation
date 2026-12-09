@@ -1676,5 +1676,203 @@ void main() {
         isNull,
       );
     });
+
+    test('LDPlayer clone lệch serial (emulator-5556 offline, 127.0.0.1:5557 online): inspectDevice tự chuyển alias và không báo chưa cài', () async {
+      final cmds = <String>[];
+      String lastReqId = '';
+
+      final service = SmartAutoClickerService(
+        commandRunner: (exe, args) async {
+          final joined = args.join(' ');
+          cmds.add(joined);
+          final reqIdx = args.indexOf('request_id');
+          if (reqIdx != -1 && reqIdx + 1 < args.length) {
+            lastReqId = args[reqIdx + 1];
+          }
+          if (joined == 'devices') {
+            return ProcessResult(
+              0,
+              0,
+              'List of devices attached\nemulator-5556\toffline\n127.0.0.1:5557\tdevice\n',
+              '',
+            );
+          }
+          // Lệnh gửi vào emulator-5556 phải thất bại giống máy ảo clone thật
+          if (args.length >= 2 && args[1] == 'emulator-5556') {
+            return ProcessResult(0, 1, '', "error: device 'emulator-5556' offline");
+          }
+          if (joined.contains('pm list packages com.buzbuz.smartautoclicker')) {
+            return ProcessResult(0, 0, 'package:com.buzbuz.smartautoclicker.debug\n', '');
+          }
+          if (joined.contains('dumpsys package com.buzbuz.smartautoclicker.debug')) {
+            return ProcessResult(
+              0,
+              0,
+              'versionCode=1050000\ncom.buzbuz.smartautoclicker.debug/com.buzbuz.smartautoclicker.remote.RemoteControlReceiver\n',
+              '',
+            );
+          }
+          if (joined.contains('remote_status.json')) {
+            return ProcessResult(
+              0,
+              0,
+              jsonEncode({
+                'ok': true,
+                'requestId': lastReqId,
+                'action': 'LIST_SCENARIOS',
+                'lastAction': 'LIST_SCENARIOS',
+                'packageName': 'com.buzbuz.smartautoclicker.debug',
+                'accessibilityReady': true,
+                'overlayPermissionGranted': true,
+                'scenarios': [],
+              }),
+              '',
+            );
+          }
+          return ProcessResult(0, 0, '', '');
+        },
+      );
+
+      final report = await service.inspectDevice(
+        serial: 'emulator-5556',
+        adbExeOverride: 'adb',
+        autoInstallAndGrant: true,
+      );
+
+      expect(report.installed, isTrue);
+      expect(report.hasRemoteBridge, isTrue);
+      expect(report.packageName, SmartAutoClickerService.debugPackageName);
+      expect(report.error, isNull);
+      // Tuyệt đối không chạy adb install khi máy clone đã có sẵn bản hợp lệ
+      expect(cmds.any((c) => c.contains(' install ')), isFalse);
+      // Toàn bộ lệnh cấp quyền & quét phải chạy trên serial online thật 127.0.0.1:5557
+      expect(cmds.any((c) => c.contains('-s 127.0.0.1:5557 shell appops set')), isTrue);
+    });
+
+    test('LDPlayer clone khi pm list packages lỗi/rỗng: fallback pm path & query-receivers vẫn phát hiện Người dẫn đường cài sẵn', () async {
+      int pmListCalls = 0;
+      final service = SmartAutoClickerService(
+        commandRunner: (exe, args) async {
+          final joined = args.join(' ');
+          if (joined.contains('pm list packages com.buzbuz.smartautoclicker')) {
+            pmListCalls++;
+            // Giả lập pm list packages <filter> lỗi tạm thời trên LDPlayer clone
+            return ProcessResult(0, 1, '', "cmd: Can't find service: package");
+          }
+          if (joined.contains('pm path com.buzbuz.smartautoclicker.debug')) {
+            return ProcessResult(
+              0,
+              0,
+              'package:/data/app/com.buzbuz.smartautoclicker.debug-abc/base.apk\n',
+              '',
+            );
+          }
+          if (joined.contains('dumpsys package com.buzbuz.smartautoclicker.debug')) {
+            return ProcessResult(0, 0, 'versionCode=1050000\nRemoteControlReceiver\n', '');
+          }
+          return ProcessResult(0, 0, '', '');
+        },
+      );
+
+      final pkg = await service.ensureInstalled(
+        adbExe: 'adb',
+        serial: 'emulator-5558',
+        transientRetryDelay: const Duration(milliseconds: 5),
+      );
+      expect(pkg, SmartAutoClickerService.debugPackageName);
+      expect(pmListCalls, 3);
+    });
+
+    test('LDPlayer clone đã cài sẵn Người dẫn đường có Remote Bridge nhưng nâng cấp APK đụng INSTALL_FAILED_UPDATE_INCOMPATIBLE: giữ nguyên bản cài sẵn, không báo lỗi', () async {
+      final tmpDir = Directory.systemTemp.createTempSync('clicker_clone_apk_');
+      addTearDown(() => tmpDir.deleteSync(recursive: true));
+      final fakeApk = File(p.join(tmpDir.path, 'nguoi-dan-duong-universal.apk'))..writeAsBytesSync([0x50, 0x4b, 3, 4]);
+
+      final cmds = <String>[];
+      final service = SmartAutoClickerService(
+        commandRunner: (exe, args) async {
+          final joined = args.join(' ');
+          cmds.add(joined);
+          if (joined.contains('pm list packages com.buzbuz.smartautoclicker')) {
+            return ProcessResult(0, 0, 'package:com.buzbuz.smartautoclicker.debug\n', '');
+          }
+          if (joined.contains('dumpsys package com.buzbuz.smartautoclicker.debug')) {
+            // Giả lập máy clone đang có bản Remote Bridge cũ hơn (versionCode=1040000) với khóa ký khác
+            return ProcessResult(
+              0,
+              0,
+              'versionCode=1040000\ncom.buzbuz.smartautoclicker.debug/com.buzbuz.smartautoclicker.remote.RemoteControlReceiver\n',
+              '',
+            );
+          }
+          if (joined.contains('install')) {
+            return ProcessResult(
+              0,
+              1,
+              '',
+              'Failure [INSTALL_FAILED_UPDATE_INCOMPATIBLE: Package com.buzbuz.smartautoclicker.debug signatures do not match previously installed version; ignoring!]',
+            );
+          }
+          return ProcessResult(0, 0, '', '');
+        },
+      );
+
+      final pkg = await service.ensureInstalled(
+        adbExe: 'adb',
+        serial: 'emulator-5560',
+        apkPathOverride: fakeApk.path,
+        transientRetryDelay: const Duration(milliseconds: 5),
+      );
+
+      expect(pkg, SmartAutoClickerService.debugPackageName);
+      // Không được gỡ app cài sẵn (tránh xóa sạch kịch bản đã clone của người dùng!)
+      expect(cmds.any((c) => c.contains(' uninstall ')), isFalse);
+    });
+
+    test('LDPlayer khi adb install streaming lỗi -> tự fallback sang adb push + pm install thành công', () async {
+      final tmpDir = Directory.systemTemp.createTempSync('clicker_pm_fallback_');
+      addTearDown(() => tmpDir.deleteSync(recursive: true));
+      final fakeApk = File(p.join(tmpDir.path, 'nguoi-dan-duong-universal.apk'))..writeAsBytesSync([0x50, 0x4b, 3, 4]);
+
+      bool installedViaPm = false;
+      final cmds = <String>[];
+      final service = SmartAutoClickerService(
+        commandRunner: (exe, args) async {
+          final joined = args.join(' ');
+          cmds.add(joined);
+          if (joined.contains('pm list packages com.buzbuz.smartautoclicker')) {
+            return ProcessResult(
+              0,
+              0,
+              installedViaPm ? 'package:com.buzbuz.smartautoclicker.debug\n' : '',
+              '',
+            );
+          }
+          if (args.contains('install') && !args.contains('pm')) {
+            return ProcessResult(0, 1, '', 'adb: failed to install: Broken pipe');
+          }
+          if (args.contains('push')) {
+            return ProcessResult(0, 0, '1 file pushed.\n', '');
+          }
+          if (joined.contains('pm install')) {
+            installedViaPm = true;
+            return ProcessResult(0, 0, 'Success\n', '');
+          }
+          return ProcessResult(0, 0, '', '');
+        },
+      );
+
+      final pkg = await service.ensureInstalled(
+        adbExe: 'adb',
+        serial: 'emulator-5562',
+        apkPathOverride: fakeApk.path,
+        transientRetryDelay: const Duration(milliseconds: 5),
+      );
+
+      expect(pkg, SmartAutoClickerService.debugPackageName);
+      expect(cmds.any((c) => c.contains('push') && c.contains('/data/local/tmp/nguoi_dan_duong_install.apk')), isTrue);
+      expect(cmds.any((c) => c.contains('pm install -r -d -g /data/local/tmp/nguoi_dan_duong_install.apk')), isTrue);
+      expect(cmds.any((c) => c.contains('rm -f /data/local/tmp/nguoi_dan_duong_install.apk')), isTrue);
+    });
   });
 }
